@@ -345,6 +345,9 @@ def render_card_md(board: dict, card: dict, space: dict) -> str:
         lines.append(f"folder: {space['folder']}")
     if card.get("archived"):
         lines.append("archived: true")
+    agent = card.get("agent")
+    if isinstance(agent, dict) and agent.get("terminal"):
+        lines.append(f"agent: {agent['terminal']}")
     if deps:
         lines.append(f"depends_on: [{', '.join(deps)}]")
     if blocks:
@@ -451,7 +454,8 @@ def estimate_height(card: dict) -> int:
     preview = preview_raw[:115].rstrip() + "…" if len(preview_raw) > 115 else preview_raw
     title_lines = min(5, max(1, wrap_line_count(title or "Card", 25)))
     body_lines = min(6, wrap_line_count(preview, 30)) if preview else 0
-    return 88 + title_lines * 20 + (body_lines * 17 + 8 if body_lines else 0)
+    agent_h = 22 if (card.get("agent") or {}).get("terminal") else 0
+    return 88 + title_lines * 20 + (body_lines * 17 + 8 if body_lines else 0) + agent_h
 
 
 def rect_overlaps(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int, pad: int = 24) -> bool:
@@ -619,6 +623,7 @@ def cmd_list(args: argparse.Namespace) -> None:
             out_cards.append(
                 {
                     **c,
+                    "agent": c.get("agent"),
                     "dependsOn": deps,
                     "blocks": blocks,
                     "mdPath": display_path(card_md_path(board, c)),
@@ -1368,6 +1373,38 @@ def cmd_delete(args: argparse.Namespace) -> None:
     print(f"Deleted #{card['code']} from {space.get('name')}")
 
 
+def cmd_assign(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    terminal = args.terminal.strip()
+    if not terminal or any(ch.isspace() for ch in terminal):
+        raise SystemExit(f"Invalid terminal address: {args.terminal!r} (expected e.g. t7 or machine/t7)")
+    now = now_iso()
+    label = (args.label or "").strip() or terminal
+    card["agent"] = {"terminal": terminal, "label": label, "assignedAt": now}
+    card["updatedAt"] = now
+    save_board_and_cards(board, space, [card])
+    print(f"Assigned #{card['code']} to terminal {terminal} in {space.get('name')}")
+
+
+def cmd_unassign(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    if not card.get("agent"):
+        print(f"#{card['code']} has no linked terminal.")
+        return
+    card["agent"] = None
+    card["updatedAt"] = now_iso()
+    save_board_and_cards(board, space, [card])
+    print(f"Unassigned #{card['code']} in {space.get('name')}")
+
+
 def cmd_ref(args: argparse.Namespace) -> None:
     space = resolve_space(args.space)
     board = load_board(space)
@@ -1496,6 +1533,18 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("code")
     rm.add_argument("--space")
     rm.set_defaults(func=cmd_delete)
+
+    asg = sub.add_parser("assign", help="Link a card to an agent terminal (live status pill on the canvas)")
+    asg.add_argument("code", help="Card code (e.g. C-01)")
+    asg.add_argument("terminal", help="Terminal address (e.g. t7 or machine/t7; yours is $HC_TERMINAL_ID)")
+    asg.add_argument("--label", help="Label stored with the link (default: the address)")
+    asg.add_argument("--space")
+    asg.set_defaults(func=cmd_assign)
+
+    unasg = sub.add_parser("unassign", help="Remove the terminal link from a card")
+    unasg.add_argument("code", help="Card code (e.g. C-01)")
+    unasg.add_argument("--space")
+    unasg.set_defaults(func=cmd_unassign)
 
     rf = sub.add_parser("ref", help="Print the canonical card reference string")
     rf.add_argument("code")

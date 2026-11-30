@@ -100,6 +100,22 @@ herdr-canvas attach-image C-01 /path/to/shot.png --mention --space <space-id>
 
 Cards may reference screenshots/images as `[imagem N]` in their Markdown body; the actual files live right alongside the cards under `~/.config/herdr-app/data/canvas/cards/<spaceSlug>/refs/` and their exact paths are listed under `<!-- canvas-images -->` at the bottom of the card's `.md` file.
 
+### Link cards to agent terminals
+
+A linked card shows a live pill on the Canvas (working, needs you, idle, or
+closed); clicking it focuses that terminal. Dragging a card onto a terminal
+links it automatically.
+
+```bash
+herdr-canvas assign C-01 "$HC_TERMINAL_ID" --space <space-id>   # the terminal you run in
+herdr-canvas assign C-02 t7 --label "claude t7" --space <space-id>
+herdr-canvas unassign C-01 --space <space-id>
+```
+
+Pass a terminal address (`t7`, or `machine/t7`), not its name. The link is
+stored as `agent: <terminal>` in the card's frontmatter and as `agent` in
+`list --json`.
+
 ### Move, arrange, and delete
 
 ```bash
@@ -134,5 +150,6 @@ and boards stay immediately readable:
 ## Tracking Workflow for Agents
 
 1. Create the dependency graph with `--status todo` (and `--status doing` for active work).
+   When you or a helper agent picks up a card, `assign` it to that terminal.
 2. As prerequisites finish, mark them `--status done` — outgoing arrows turn green and unblock downstream tasks visually.
 3. Tick checklist items with `--check "<substring>"` as milestones complete.

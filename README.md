@@ -11,6 +11,7 @@ Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o *
 - **Multi-seleção & Arquivamento**: `Shift+clique` para selecionar vários cards, mover em grupo, arquivar/restaurar ou remover; filtro dedicado **`Arquivados`**.
 - **Imagens com `Ctrl+V`**: cole screenshots direto na descrição para inserir `[imagem N]` com preview abaixo, salvando tudo localmente em `~/.config/herdr-app/data/canvas/cards/<space>/refs/` (sem sujar o repositório do projeto).
 - **Bridge direta para terminais/agentes**: arraste um card (botão direito) ou o botão **`Skill`** para qualquer terminal do Herdr para colar a referência automaticamente.
+- **Vínculo ao vivo card ↔ agente**: ao receber um card (por arraste ou `herdr-canvas assign`), o terminal fica vinculado a ele. Um pill mostra o estado ao vivo (`working`, precisando de você em vermelho pulsante, conectado ou encerrado); o clique foca o terminal, ou desvincula se ele já encerrou.
 
 ## Instalação (1 comando)
 
@@ -52,7 +53,8 @@ cd herdr-canvas
 | Criar card | Duplo clique no fundo ou `+ Card` |
 | Editar card | Duplo clique no card |
 | Menu de contexto | Clique rápido com botão direito no card |
-| Enviar referência p/ terminal | Arrastar card com botão direito até o terminal |
+| Enviar referência p/ terminal (e vincular) | Arrastar card com botão direito até o terminal |
+| Focar ou desvincular o agente | Clique no pill do card, ou menu de contexto |
 | Multi-seleção | `Shift + clique` (`Ctrl+A` seleciona todos, `Esc` limpa) |
 | Conectar dependência / loop | Arrastar `○→` até outro card |
 | Zoom | `Ctrl + Scroll`, pinça, `+`, `-`, `0` (100%) e `F` (Fit) |
@@ -70,6 +72,8 @@ herdr-canvas add --type check --after C-01 --title "Validar E2E"
 herdr-canvas loop C-02 C-01 --until "Testes E2E e lint verdes" --max 5
 herdr-canvas loop-retry C-02 --reason "Falhou teste de contrato"
 herdr-canvas loop-pass C-02
+herdr-canvas assign C-01 "$HC_TERMINAL_ID"    # vincula o terminal atual (ou t7, machine/t7)
+herdr-canvas unassign C-01
 herdr-canvas arrange
 herdr-canvas archive C-01 C-02
 ```

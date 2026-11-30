@@ -19,6 +19,9 @@ import {
   getCachedBoard,
   getBoardGraphIndex,
   computeImpactChain,
+  buildLiveAgentMap,
+  focusAgentTerminal,
+  unassignCardAgent,
   getFullscreenOverlayId,
   setFullscreenOverlayId,
   pushBoardHistory,
@@ -526,6 +529,8 @@ export default class Canvas extends View {
             this.handle?.focus();
           } else if (action.kind === "clearSelection") {
             this.selectedIds.clear();
+          } else if (action.kind === "focusAgent") {
+            focusAgentTerminal(action.terminal, action.hasPane);
           } else if (action.kind === "autoFlowComponent") {
             const liveSpace = spaces().find((s) => s.id === action.spaceId) ?? spaces().find((s) => s.active);
             if (liveSpace) {
@@ -1586,7 +1591,79 @@ export default class Canvas extends View {
     cx.notify();
   }
 
-  renderCard(card, board, space, t, drag, graphIndex, rect, search = null, impact = null) {
+  // `info` is the live terminal entry for the card's agent, or undefined once it is gone.
+  renderAgentPill(card, space, t, info, compact, sc, fs) {
+    const addr = card.agent.terminal;
+    const state = !info ? "offline" : info.status === "blocked" || info.status === "working" ? info.status : "live";
+    const label = info?.label ?? addr;
+    const style = {
+      blocked: {
+        bg: withAlpha(t.blocked, "28"),
+        fg: t.blocked,
+        text: `! ${compact ? addr : label}`,
+        tip: `Agente precisando de você — clique para focar terminal ${addr}`,
+      },
+      working: {
+        bg: withAlpha(t.working, "22"),
+        fg: t.working,
+        text: compact ? addr : label,
+        tip: `Agente trabalhando — clique para focar terminal ${addr}`,
+      },
+      live: {
+        bg: t.raised,
+        fg: t.muted,
+        text: compact ? addr : label,
+        tip: `Terminal ${addr} conectado — clique para focar`,
+      },
+      offline: {
+        bg: t.raised,
+        fg: t.dim,
+        text: `${addr} ×`,
+        tip: `Terminal ${addr} encerrado — clique para desvincular`,
+      },
+    }[state];
+
+    return h_flex()
+      .id(`cc-agent-${card.id}`)
+      .min_w(0)
+      .px(sc(5, 3))
+      .py(1)
+      .gap(sc(4, 2))
+      .items_center()
+      .rounded(sc(4, 2))
+      .bg(style.bg)
+      .text_size(fs(9.5, 6.2))
+      .font_medium()
+      .text_color(style.fg)
+      .cursor_pointer()
+      .tooltip(style.tip)
+      .when(state === "blocked", (el) =>
+        el.border_1().border_color(t.blocked).loop("opacity", { from: 0.45, to: 1, period: 900 }),
+      )
+      .when(state === "working", (el) =>
+        el.child(
+          svg("mods/workspace-chrome/spinner.svg").size(sc(9, 7)).flex_none().text_color(t.working).spin(900),
+        ),
+      )
+      .when(state === "live", (el) =>
+        el.child(div().flex_none().size(sc(5, 3)).rounded(sc(3, 2)).bg(t.dim)),
+      )
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        if (info) {
+          focusAgentTerminal(addr, info.hasPane);
+          return;
+        }
+        cx.spawn(async (cx) => {
+          await unassignCardAgent(space, card.id);
+          cx.notify();
+        });
+      })
+      .child(div().min_w(0).truncate().child(style.text));
+  }
+
+  renderCard(card, board, space, t, drag, graphIndex, rect, search = null, impact = null, liveAgents = null) {
     const cz = this.boardZoom(board);
     const lod = cz < 0.38 ? "overview" : cz < 0.68 ? "compact" : "full";
     const sc = (v, min = 1) => Math.max(min, Math.round(v * cz));
@@ -1611,6 +1688,9 @@ export default class Canvas extends View {
       !isDoing && (isUpstream || impact?.downstream.has(card.id))
         ? withAlpha(isUpstream && !isDone ? t.working : t.accent, "80")
         : null;
+    const agentAddr = card.agent?.terminal ?? null;
+    const agentInfo = agentAddr ? liveAgents?.get(agentAddr) : undefined;
+    const isAgentBlocked = agentInfo?.status === "blocked";
     const checks = graphIndex.checklistByCardId.get(card.id) ?? null;
     const blockers = !isDone ? (graphIndex.blockersByCardId.get(card.id) ?? []) : [];
     const cardLoops = graphIndex.loopsByCardId.get(card.id) ?? [];
@@ -1810,6 +1890,17 @@ export default class Canvas extends View {
     // Tier 3: Bird's-eye overview tile (10% - 37% zoom) — zero overlap, crisp macro map!
     if (lod === "overview") {
       const showTitle = boundedH >= 32 && cardW >= 44;
+      if (isAgentBlocked) {
+        cardShell.child(
+          div()
+            .absolute()
+            .inset_0()
+            .rounded(innerRadius)
+            .border_2()
+            .border_color(t.blocked)
+            .loop("opacity", { from: 0.25, to: 1, period: 900 }),
+        );
+      }
       return cardShell.child(
         v_flex()
           .size_full()
@@ -1838,9 +1929,9 @@ export default class Canvas extends View {
                   .flex_none()
                   .size(Math.max(4, Math.round(14 * cz)))
                   .rounded(4)
-                  .bg(statusColor)
-                  .when(isDoing, (d) =>
-                    d.loop("opacity", { from: 0.3, to: 1, period: 1100, easing: "ease-in-out" }),
+                  .bg(isAgentBlocked ? t.blocked : statusColor)
+                  .when(isDoing || isAgentBlocked, (d) =>
+                    d.loop("opacity", { from: 0.3, to: 1, period: isAgentBlocked ? 900 : 1100, easing: "ease-in-out" }),
                   ),
               ),
           )
@@ -1942,12 +2033,15 @@ export default class Canvas extends View {
               .whitespace_normal()
               .child(card.title),
           )
-          .when(Boolean(checks || primaryLoop || card.images?.length), (el) =>
+          .when(Boolean(checks || primaryLoop || card.images?.length || agentAddr), (el) =>
             el.child(
               h_flex()
                 .flex_none()
                 .items_center()
                 .gap(sc(4, 2))
+                .when(Boolean(agentAddr), (row) =>
+                  row.child(this.renderAgentPill(card, space, t, agentInfo, true, sc, fs)),
+                )
                 .when(Boolean(checks), (row) =>
                   row.child(
                     div()
@@ -2118,6 +2212,9 @@ export default class Canvas extends View {
               .whitespace_normal()
               .child(bodyPreview),
           ),
+        )
+        .when(Boolean(agentAddr), (el) =>
+          el.child(h_flex().min_w(0).child(this.renderAgentPill(card, space, t, agentInfo, false, sc, fs))),
         )
         .child(
           h_flex()
@@ -2423,6 +2520,9 @@ export default class Canvas extends View {
       board && !search && this.impactFocus && this.selectedIds.size > 0
         ? computeImpactChain(board, this.selectedIds)
         : null;
+    // Queried once per frame, and only when some visible card is linked.
+    const liveAgents =
+      !checking() && visibleCards.some((c) => c.agent?.terminal) ? buildLiveAgentMap() : null;
     const edgesView =
       board && !checking()
         ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting, impact)
@@ -3349,7 +3449,7 @@ export default class Canvas extends View {
           // Cards layer (viewport-culled)
           .children(
             mountedCards.map((card) =>
-              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id), search, impact),
+              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id), search, impact, liveAgents),
             ),
           )
           // Clickable edge midpoint remove buttons

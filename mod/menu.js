@@ -16,6 +16,8 @@ import {
   formatCardReference,
   syncCardMarkdown,
   enqueuePanelAction,
+  buildLiveAgentMap,
+  unassignCardAgent,
 } from "./store.js";
 
 function menuSelection(board, card, rawIds) {
@@ -41,6 +43,14 @@ function menuEntries(board, card, rawSelectedIds) {
       ? `Arquivar ${sel.length} selecionados`
       : "Arquivar card";
   const deleteLabel = multi ? `Excluir ${sel.length} selecionados` : "Excluir card";
+  const agentAddr = card.agent?.terminal;
+  const agentAlive = Boolean(agentAddr && buildLiveAgentMap().has(agentAddr));
+  const agentEntries = agentAddr
+    ? [
+        ...(agentAlive ? [{ id: "focus-agent", label: `Focar terminal ${agentAddr}`, sep: true }] : []),
+        { id: "unassign-agent", label: "Desvincular agente", sep: !agentAlive },
+      ]
+    : [];
   return [
     { id: "edit", label: "Editar card" },
     { id: "connect", label: "Conectar dependência →" },
@@ -48,6 +58,7 @@ function menuEntries(board, card, rawSelectedIds) {
     ...(edgeCount > 0 ? [{ id: "disconnect", label: `Remover conexões (${edgeCount})` }] : []),
     { id: "paste", label: "Colar ref no terminal focado", sep: true },
     { id: "copy", label: "Copiar referência" },
+    ...agentEntries,
     { id: "status", label: `Mover para ${nextSt}`, sep: true },
     { id: "dup", label: "Duplicar card" },
     { id: "archive", label: archiveLabel, sep: true },
@@ -61,7 +72,8 @@ export function initMenu(view, _p, cx) {
   view.handle.focus();
 }
 
-export function runMenuChoice(view, p, idx, cx) {
+// Chosen by id: entries come and go with the agent's liveness, so positions are not stable.
+export function runMenuChoice(view, p, itemId, cx) {
   const board = getBoardById(p.spaceId);
   const card = board?.cards.find((c) => c.id === p.cardId);
   const space = spaces().find((s) => s.id === p.spaceId) ?? spaces().find((s) => s.active);
@@ -69,9 +81,8 @@ export function runMenuChoice(view, p, idx, cx) {
     closeOverlay(p.overlay);
     return;
   }
-  const items = menuEntries(board, card, p.selectedIds);
+  const item = menuEntries(board, card, p.selectedIds).find((it) => it.id === itemId);
   const selIds = menuSelection(board, card, p.selectedIds);
-  const item = items[idx];
   if (!item) return;
 
   switch (item.id) {
@@ -145,6 +156,20 @@ export function runMenuChoice(view, p, idx, cx) {
       });
       break;
     }
+    case "focus-agent": {
+      const address = card.agent.terminal;
+      const hasPane = Boolean(buildLiveAgentMap().get(address)?.hasPane);
+      // The panel runs it, after this popup is gone.
+      enqueuePanelAction({ kind: "focusAgent", terminal: address, hasPane });
+      closeOverlay(p.overlay);
+      break;
+    }
+    case "unassign-agent":
+      cx.spawn(async () => {
+        await unassignCardAgent(space, card.id);
+        closeOverlay(p.overlay);
+      });
+      break;
     case "status":
       cx.spawn(async () => {
         await updateCard(space, card.id, { status: nextStatus(card.status) });
@@ -209,7 +234,7 @@ export function renderMenu(view, p) {
     .on_key_down((e, cx) => {
       if (e.key === "down") view.menuAt = (view.menuAt + 1) % items.length;
       else if (e.key === "up") view.menuAt = (view.menuAt + items.length - 1) % items.length;
-      else if (e.key === "enter") runMenuChoice(view, p, view.menuAt, cx);
+      else if (e.key === "enter") runMenuChoice(view, p, items[view.menuAt]?.id, cx);
       else if (e.key === "escape") closeOverlay(p.overlay);
       else return;
       cx.notify();
@@ -255,7 +280,7 @@ export function renderMenu(view, p) {
               .text_color(it.danger ? t.ansi1 : t.foreground)
               .when(i === view.menuAt, (el) => el.bg(t.selected))
               .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => runMenuChoice(view, p, i, cx))
+              .on_click((_e, cx) => runMenuChoice(view, p, it.id, cx))
               .child(it.label),
           ),
       ),

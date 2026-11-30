@@ -1,6 +1,6 @@
 // Shared state, persistence, Markdown card sync, and right-drag bridge for Canvas.
 import * as fs from "fs/promises";
-import { appHome, home, spaces, panes, focused, run, exec, notify, setShared, shared, checking } from "herdr";
+import { appHome, home, spaces, panes, focused, agents, terminals, run, exec, closeOverlay, notify, setShared, shared, checking } from "herdr";
 
 export const DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");
 const STORE_SYM = Symbol.for("herdr.canvas.store.v1");
@@ -15,6 +15,8 @@ export const COMPONENT_GAP_Y = 56;
 export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 1.6;
 export const DEFAULT_LOOP_MAX = 5;
+// Extra height of the linked-agent row on a full-detail card.
+const AGENT_ROW_HEIGHT = 22;
 
 export function clampZoom(value) {
   const n = Number(value);
@@ -168,6 +170,7 @@ function cardMarkdownFingerprint(card) {
     card.title,
     card.body,
     card.images ?? [],
+    card.agent?.terminal ?? "",
   ]);
 }
 
@@ -468,6 +471,7 @@ export function renderCardMarkdown(board, card, space) {
   ];
   if (space?.folder) lines.push(`folder: ${space.folder}`);
   if (card.archived) lines.push(`archived: true`);
+  if (card.agent?.terminal) lines.push(`agent: ${card.agent.terminal}`);
   if (deps.length) lines.push(`depends_on: [${deps.join(", ")}]`);
   if (blocks.length) lines.push(`blocks: [${blocks.join(", ")}]`);
   if (loops.length) {
@@ -544,8 +548,10 @@ export function parseCardMarkdown(text) {
     rest = (heading[2] ?? "").replace(/^\r?\n+/, "");
   }
   rest = rest.replace(/\r?\n?<!-- canvas-(?:images|loop-log) -->[\s\S]*$/, "");
+  const agent = String(meta.agent ?? "").replace(/^["']|["']$/g, "").trim();
   return {
     code: meta.id || null,
+    agent: agent && agent !== "null" && agent !== "~" ? agent : null,
     type: CARD_TYPES.some((t) => t.key === meta.type) ? meta.type : null,
     status: CARD_STATUSES.some((s) => s.key === meta.status) ? meta.status : null,
     priority: CARD_PRIORITIES.some((p) => p.key === meta.priority) ? meta.priority : null,
@@ -638,7 +644,7 @@ function boardIndexSignature(board) {
   let sig = `${cards.length}:${edges.length}|`;
   for (let i = 0; i < cards.length; i++) {
     const c = cards[i];
-    sig += `${c.id},${c.code},${c.status},${c.archived ? 1 : 0},${c.title?.length ?? 0},${c.body?.length ?? 0},${c.updatedAt ?? ""};`;
+    sig += `${c.id},${c.code},${c.status},${c.archived ? 1 : 0},${c.title?.length ?? 0},${c.body?.length ?? 0},${c.updatedAt ?? ""},${c.agent?.terminal ?? ""};`;
   }
   sig += "|";
   for (let i = 0; i < edges.length; i++) {
@@ -746,7 +752,8 @@ export function getBoardGraphIndex(board) {
     const title = (c.title ?? "").trim();
     const titleLines = Math.min(5, Math.max(1, wrapLineCount(title || "Card", 25)));
     const bodyLines = preview ? Math.min(6, wrapLineCount(preview, 30)) : 0;
-    estHeightByCardId.set(c.id, 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0));
+    const agentH = c.agent?.terminal ? AGENT_ROW_HEIGHT : 0;
+    estHeightByCardId.set(c.id, 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0) + agentH);
   }
 
   const deps = [];
@@ -1059,6 +1066,7 @@ export async function syncExternalMarkdownChanges(board, space, changedPaths) {
         changed = true;
       }
       if (parsed.title && parsed.title !== card.title) { card.title = parsed.title; changed = true; }
+      if (parsed.agent && parsed.agent !== card.agent?.terminal) { card.agent = makeCardAgent(parsed.agent); changed = true; }
       if (typeof parsed.body === "string" && parsed.body !== (card.body ?? "")) { card.body = parsed.body; changed = true; }
       if (changed) {
         card.updatedAt = new Date().toISOString();
@@ -1159,6 +1167,61 @@ export async function updateCard(space, cardId, patch, options = {}) {
   wakeStoreListeners();
   await Promise.all([saveBoard(board, space), syncCardMarkdown(board, card, space)]);
   return card;
+}
+
+function makeCardAgent(terminal, label = "") {
+  return { terminal, label: label || terminal, assignedAt: new Date().toISOString() };
+}
+
+export async function assignCardAgent(space, cardId, terminal, label = "", options = {}) {
+  const address = String(terminal ?? "").trim();
+  const card = getCachedBoard(space)?.cards.find((c) => c.id === cardId);
+  if (!address || !card) return null;
+  const agent = makeCardAgent(address, label);
+  if (card.agent?.terminal === address && card.agent.label === agent.label) return card;
+  return updateCard(space, cardId, { agent }, options);
+}
+
+export async function unassignCardAgent(space, cardId, options = {}) {
+  const card = getCachedBoard(space)?.cards.find((c) => c.id === cardId);
+  if (!card?.agent) return card ?? null;
+  return updateCard(space, cardId, { agent: null }, options);
+}
+
+function shortAgentLabel(program, name, address) {
+  return `${program?.key || program?.name || name || ""} ${address}`.trim();
+}
+
+// Live terminals by address; an agent's own report wins over the raw terminal entry.
+export function buildLiveAgentMap() {
+  const map = new Map();
+  if (checking()) return map;
+  const withPane = new Set(panes().map((p) => p.terminal).filter(Boolean));
+  const add = (item, status) => {
+    map.set(item.address, {
+      status,
+      label: shortAgentLabel(item.program, item.name, item.address),
+      live: true,
+      hasPane: withPane.has(item.address),
+    });
+  };
+  for (const term of terminals()) {
+    if (term.state !== "live") continue;
+    const status = typeof term.status === "string" ? term.status : term.status?.state;
+    add(term, status === "error" ? "blocked" : status || "idle");
+  }
+  for (const agent of agents()) add(agent, agent.status);
+  return map;
+}
+
+// Sub-agents without a pane can only be peeked. Leaves fullscreen first so the terminal shows.
+export function focusAgentTerminal(address, hasPane) {
+  const overlayId = getFullscreenOverlayId();
+  if (overlayId) {
+    setFullscreenOverlayId(null);
+    closeOverlay(overlayId);
+  }
+  run(hasPane ? "pane.focus" : "terminal.peek", { terminal: address });
 }
 
 export async function deleteCard(space, cardId) {
@@ -1473,7 +1536,8 @@ export function estimateCardHeight(card) {
   const preview = cleanBodyPreview(card?.body ?? "", 115);
   const titleLines = Math.min(5, Math.max(1, wrapLineCount(title || "Card", 25)));
   const bodyLines = preview ? Math.min(6, wrapLineCount(preview, 30)) : 0;
-  return 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0);
+  const agentH = card?.agent?.terminal ? AGENT_ROW_HEIGHT : 0;
+  return 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0) + agentH;
 }
 
 function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
@@ -1962,9 +2026,15 @@ export function pasteCardReferenceToPane(space, board, card, targetPane, cx) {
   const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
   cx.spawn(async (cx) => {
     try {
-      await syncCardMarkdown(board, card, space);
+      if (targetPane?.terminal) {
+        await assignCardAgent(space, card.id, targetPane.terminal, targetLabel);
+      }
+      // The board may have been reloaded since the drag started; never write a stale card.
+      const live = getCachedBoard(space);
+      const fresh = live?.cards.find((c) => c.id === card.id);
+      await syncCardMarkdown(fresh ? live : board, fresh ?? card, space);
     } catch {
-      // Best-effort markdown sync before paste.
+      // Best-effort link and markdown sync before paste.
     }
     cx.write_to_clipboard(refText);
     if (targetPane?.pane) {
