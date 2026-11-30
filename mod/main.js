@@ -200,11 +200,16 @@ class EdgeFlowLayer extends View {
   init(p, cx) {
     this.flowKey = p?.flowKey ?? null;
     this.alive = true;
+    this.hasPainted = false;
     if (checking() || !this.flowKey) return;
     cx.spawn(async (cx) => {
       while (this.alive) {
         const st = FLOW_CHANNELS.get(this.flowKey);
         if (!st || !st.active || st.paused || !st.edges.length || appWindow()?.visible === false) {
+          if (this.hasPainted) {
+            this.hasPainted = false;
+            cx.notify();
+          }
           await new Promise((resolve) => {
             if (st) st.wake = resolve;
             else resolve();
@@ -213,6 +218,7 @@ class EdgeFlowLayer extends View {
           if (cur) cur.wake = null;
           continue;
         }
+        this.hasPainted = true;
         cx.notify();
         await cx.sleep(33);
       }
@@ -2075,13 +2081,16 @@ export default class Canvas extends View {
         ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting)
         : { paintElements: [], midButtons: [], flowEdges: [] };
     if (this.flowState) {
+      const prevActive = this.flowState.active;
       this.flowState.edges = edgesView.flowEdges ?? [];
       this.flowState.active = this.flowState.edges.length > 0;
       this.flowState.paused = isInteracting;
-      if (this.flowState.active && !this.flowState.paused && this.flowState.wake) {
-        const fn = this.flowState.wake;
-        this.flowState.wake = null;
-        fn();
+      if ((this.flowState.active && !this.flowState.paused) || (prevActive && !this.flowState.active)) {
+        if (this.flowState.wake) {
+          const fn = this.flowState.wake;
+          this.flowState.wake = null;
+          fn();
+        }
       }
     }
 
@@ -2952,7 +2961,7 @@ export default class Canvas extends View {
           // Directed dependency curves (GPU paths)
           .children(edgesView.paintElements)
           // Animated energy pulses along outgoing edges of 'doing' cards (isolated retained child view)
-          .when(Boolean(this.flowLayer), (el) =>
+          .when(Boolean(this.flowLayer && this.flowState?.active && !isInteracting), (el) =>
             el.child(div().absolute().inset_0().child(this.flowLayer)),
           )
           // Cards layer (viewport-culled)
