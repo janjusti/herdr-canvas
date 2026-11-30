@@ -123,6 +123,7 @@ export default class Canvas extends View {
     this.lastMeasuredZoom = 1;
     this.cardDrag = null;
     this.panDrag = null;
+    this.selectBox = null;
     this.connectFromId = null;
     this.connectDrag = null;
     this.connectCursor = null;
@@ -247,6 +248,7 @@ export default class Canvas extends View {
     this.viewArchived = false;
     this.cardDrag = null;
     this.panDrag = null;
+    this.selectBox = null;
     this.connectFromId = null;
     this.connectDrag = null;
     this.hoveredCardId = null;
@@ -1684,7 +1686,7 @@ export default class Canvas extends View {
     const graphIndex = getBoardGraphIndex(board);
     const stageW = Math.max(300, this.stageSize.width || this.size.width || 368);
     const stageH = Math.max(300, this.stageSize.height || this.size.height || 600);
-    const isInteracting = Boolean(this.panDrag?.moved || this.cardDrag?.moved);
+    const isInteracting = Boolean(this.panDrag?.moved || this.cardDrag?.moved || this.selectBox?.moved);
     const cardRectMap = new Map();
     const mountedCards = [];
     const cardCullPad = 140;
@@ -1756,7 +1758,12 @@ export default class Canvas extends View {
       .text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && (this.connectFromId || this.connectDrag)) {
+        if (e.key === "escape" && this.selectBox) {
+          this.selectedIds = new Set(this.selectBox.baseSelection);
+          this.selectBox = null;
+          cx.stop_propagation();
+          this.flushInteractiveNotify(cx);
+        } else if (e.key === "escape" && (this.connectFromId || this.connectDrag)) {
           this.connectFromId = null;
           this.connectDrag = null;
           this.hoveredCardId = null;
@@ -1916,7 +1923,41 @@ export default class Canvas extends View {
           return;
         }
 
-        // 3. Canvas background pan drag (left or middle button)
+        // 2b. Left-button box-select marquee on canvas background
+        if (this.selectBox && board) {
+          if (e.pressed_button !== "left") {
+            this.selectBox = null;
+            this.flushInteractiveNotify(cx);
+            return;
+          }
+          const dx = (e.position.x - this.selectBox.startMouse.x) / z;
+          const dy = (e.position.y - this.selectBox.startMouse.y) / z;
+          if (!this.selectBox.moved && Math.hypot(dx, dy) >= 4) {
+            this.selectBox.moved = true;
+          }
+          if (this.selectBox.moved) {
+            const curX = this.selectBox.startStage.x + dx;
+            const curY = this.selectBox.startStage.y + dy;
+            this.selectBox.curStage = { x: curX, y: curY };
+            const minX = Math.min(this.selectBox.startStage.x, curX);
+            const maxX = Math.max(this.selectBox.startStage.x, curX);
+            const minY = Math.min(this.selectBox.startStage.y, curY);
+            const maxY = Math.max(this.selectBox.startStage.y, curY);
+            const nextSel = new Set(this.selectBox.baseSelection);
+            for (let i = 0; i < visibleCards.length; i++) {
+              const c = visibleCards[i];
+              const r = cardRectMap.get(c.id) ?? this.cardRect(c, board, graphIndex);
+              if (r.x + r.w >= minX && r.x <= maxX && r.y + r.h >= minY && r.y <= maxY) {
+                nextSel.add(c.id);
+              }
+            }
+            this.selectedIds = nextSel;
+            this.requestInteractiveNotify(cx);
+          }
+          return;
+        }
+
+        // 3. Canvas background pan drag (right or middle button)
         if (this.panDrag && board) {
           if (e.pressed_button !== this.panDrag.button) {
             if (this.panDrag.moved) this.schedulePanSave(board, space, cx);
@@ -2013,10 +2054,8 @@ export default class Canvas extends View {
           }
           this.flushInteractiveNotify(cx);
         }
-        if (this.panDrag?.button === "left" && board) {
-          const moved = this.panDrag.moved;
-          this.panDrag = null;
-          if (moved) this.schedulePanSave(board, space, cx);
+        if (this.selectBox) {
+          this.selectBox = null;
           this.flushInteractiveNotify(cx);
         }
       })
@@ -2029,6 +2068,13 @@ export default class Canvas extends View {
         }
       })
       .on_window_mouse_up("right", (e, cx) => {
+        if (this.panDrag?.button === "right" && board) {
+          const moved = this.panDrag.moved;
+          this.panDrag = null;
+          if (moved) this.schedulePanSave(board, space, cx);
+          this.flushInteractiveNotify(cx);
+          return;
+        }
         const d = getDragState();
         if ((!d.pending && !d.active) || d.button !== "right") return;
         const wasActive = d.active;
@@ -2392,7 +2438,7 @@ export default class Canvas extends View {
           .overflow_hidden()
           .bg(t.canvas)
           .when(Boolean(this.panDrag?.moved), (el) => el.cursor_grabbing())
-          .when(Boolean(connectSrcCard), (el) => el.cursor_crosshair())
+          .when(Boolean(this.selectBox?.moved || connectSrcCard), (el) => el.cursor_crosshair())
           .on_size_change((size, cx) => {
             const w = Math.round(size.width / zoom);
             const h = Math.round(size.height / zoom);
@@ -2411,13 +2457,14 @@ export default class Canvas extends View {
               cx.notify();
               return;
             }
+            const baseSelection = e.modifiers?.shift ? new Set(this.selectedIds) : new Set();
             if (!e.modifiers?.shift) {
               this.selectedIds.clear();
             }
             this.handle?.focus();
             if (!board || !space) return;
+            const z = settings().zoom || 1;
             if (e.click_count === 2 && e.local_position && !this.viewArchived) {
-              const z = settings().zoom || 1;
               const boardZ = this.boardZoom(board);
               const x = Math.round((e.local_position.x / z - board.pan.x) / boardZ - CARD_WIDTH / 2);
               const y = Math.round((e.local_position.y / z - board.pan.y) / boardZ - 36);
@@ -2425,8 +2472,27 @@ export default class Canvas extends View {
               cx.notify();
               return;
             }
+            const startStage = e.local_position
+              ? { x: e.local_position.x / z, y: e.local_position.y / z }
+              : this.stageBounds
+                ? { x: (e.position.x - this.stageBounds.x) / z, y: (e.position.y - this.stageBounds.y) / z }
+                : { x: 0, y: 0 };
+            this.selectBox = {
+              startMouse: e.position,
+              startStage,
+              curStage: startStage,
+              baseSelection,
+              moved: false,
+            };
+            cx.notify();
+          })
+          .on_mouse_down("right", (e, cx) => {
+            if (!board) return;
+            cx.stop_propagation();
+            this.handle?.focus();
+            this.selectBox = null;
             this.panDrag = {
-              button: "left",
+              button: "right",
               startMouse: e.position,
               origPanX: board.pan.x,
               origPanY: board.pan.y,
@@ -2437,6 +2503,7 @@ export default class Canvas extends View {
           .on_mouse_down("middle", (e, cx) => {
             if (!board) return;
             cx.stop_propagation();
+            this.selectBox = null;
             this.panDrag = {
               button: "middle",
               startMouse: e.position,
@@ -2496,7 +2563,27 @@ export default class Canvas extends View {
           )
           // Clickable edge midpoint remove buttons
           .children(edgesView.midButtons)
-          // Floating batch selection bar (Shift+click multi-select)
+          // Box-select marquee overlay (left-drag on canvas background)
+          .when(Boolean(this.selectBox?.moved), (el) => {
+            const sb = this.selectBox;
+            const bx = Math.round(Math.min(sb.startStage.x, sb.curStage.x));
+            const by = Math.round(Math.min(sb.startStage.y, sb.curStage.y));
+            const bw = Math.max(2, Math.round(Math.abs(sb.curStage.x - sb.startStage.x)));
+            const bh = Math.max(2, Math.round(Math.abs(sb.curStage.y - sb.startStage.y)));
+            return el.child(
+              div()
+                .absolute()
+                .left(bx)
+                .top(by)
+                .w(bw)
+                .h(bh)
+                .rounded(4)
+                .border_1()
+                .border_color(t.accent)
+                .bg(withAlpha(t.accent, "22")),
+            );
+          })
+          // Floating batch selection bar (box-select or Shift+click multi-select)
           .when(Boolean(board && space && selectedList.length > 0 && !drag.active && !connectSrcCard), (el) =>
             el.child(
               h_flex()
@@ -2514,6 +2601,7 @@ export default class Canvas extends View {
                 .bg(withAlpha(t.popover, "f2"))
                 .shadow_sm()
                 .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
                 .child(
                   div()
                     .text_size(11)
@@ -2644,6 +2732,7 @@ export default class Canvas extends View {
                 .bg(withAlpha(t.popover, "eb"))
                 .shadow_sm()
                 .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
                 .child(
                   div()
                     .id("canvas-zoom-out")
@@ -2898,7 +2987,7 @@ export default class Canvas extends View {
             div()
               .flex_1()
               .truncate()
-              .child("Shift+clique multi-seleção · ○→ conectar · Ctrl+scroll zoom"),
+              .child("Arraste esq. selecionar · Arraste dir. mover canvas · ○→ conectar · Ctrl+scroll zoom"),
           )
           .when(Boolean(board), (el) =>
             el.child(
