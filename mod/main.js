@@ -58,6 +58,7 @@ import {
 } from "./store.js";
 import { initEditor, renderEditor } from "./editor.js";
 import { initMenu, renderMenu } from "./menu.js";
+import { initTemplates, renderTemplates } from "./templates.js";
 import { initLoopEditor, renderLoopEditor } from "./loop_editor.js";
 
 const GRID_STEP = 120;
@@ -357,6 +358,10 @@ export default class Canvas extends View {
       initLoopEditor(this, p, cx);
       return;
     }
+    if (this.role === "templates") {
+      initTemplates(this, p, cx);
+      return;
+    }
 
     this.isFullscreen = Boolean(p.fullscreen);
     this.overlayId = p.overlay ?? null;
@@ -520,7 +525,9 @@ export default class Canvas extends View {
       while (this.alive) {
         await nextStoreChange();
         if (!this.alive) break;
-        for (const action of drainPanelActions()) {
+        // A panel paused behind the fullscreen canvas leaves queued actions to it.
+        const paused = !this.isFullscreen && Boolean(getFullscreenOverlayId());
+        for (const action of paused ? [] : drainPanelActions()) {
           if (action.kind === "pasteCard") {
             pasteCardReferenceToPane(action.space, action.board, action.card, action.target, cx);
           } else if (action.kind === "startConnect") {
@@ -529,6 +536,12 @@ export default class Canvas extends View {
             this.handle?.focus();
           } else if (action.kind === "clearSelection") {
             this.selectedIds.clear();
+          } else if (action.kind === "focusCreatedCards") {
+            // Filters could hide part of the new block and drop it from the selection.
+            this.viewArchived = false;
+            this.filterType = "all";
+            this.selectedIds = new Set(action.ids);
+            this.handle?.focus();
           } else if (action.kind === "focusAgent") {
             focusAgentTerminal(action.terminal, action.hasPane);
           } else if (action.kind === "autoFlowComponent") {
@@ -697,6 +710,21 @@ export default class Canvas extends View {
         initialType: options.type ?? (this.filterType !== "all" ? this.filterType : "idea"),
         initialX: options.x,
         initialY: options.y,
+        viewportWidth: this.stageSize.width || this.size.width || 368,
+      },
+    });
+  }
+
+  openTemplates(space, at) {
+    if (!space) return;
+    openOverlay({
+      mod: "canvas",
+      kind: "popup",
+      width: 280,
+      at,
+      props: {
+        role: "templates",
+        spaceId: space.id,
         viewportWidth: this.stageSize.width || this.size.width || 368,
       },
     });
@@ -2397,6 +2425,7 @@ export default class Canvas extends View {
     if (this.role === "editor") return renderEditor(this, p);
     if (this.role === "menu") return renderMenu(this, p);
     if (this.role === "loop") return renderLoopEditor(this, p);
+    if (this.role === "templates") return renderTemplates(this, p);
 
     // Subscribe to shared rev so edits from editor/menu overlays refresh immediately.
     void currentCanvasRev();
@@ -3113,7 +3142,32 @@ export default class Canvas extends View {
           )
           .child(
             h_flex()
+              .id("canvas-templates-btn")
+              .h(25)
+              .px(7)
+              .flex_none()
+              .items_center()
+              .rounded(6)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .text_size(11)
+              .font_medium()
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip("Criar mini-fluxo pronto a partir de template")
+              // Mouse down rather than click: only it carries the position that anchors the popup.
+              .on_mouse_down("left", (e, cx) => {
+                cx.stop_propagation();
+                this.openTemplates(space, e.position);
+              })
+              .child("Fluxo ▾"),
+          )
+          .child(
+            h_flex()
               .id("canvas-new")
+              .flex_none()
               .h(25)
               .px(9)
               .gap(4)

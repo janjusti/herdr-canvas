@@ -15,6 +15,8 @@ export const COMPONENT_GAP_Y = 56;
 export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 1.6;
 export const DEFAULT_LOOP_MAX = 5;
+// Room above a block for the arc of its loop edge.
+const LOOP_HEADROOM = 96;
 // Extra height of the linked-agent row on a full-detail card.
 const AGENT_ROW_HEIGHT = 22;
 
@@ -34,6 +36,52 @@ export const CARD_TYPES = [
   { key: "fix", label: "Fix", short: "FIX", colorKey: "ansi1" },
   { key: "task", label: "Task", short: "TASK", colorKey: "ansi6" },
   { key: "check", label: "Check", short: "CHECK", colorKey: "ansi5" },
+];
+
+// Ready-made mini-flows. Cards sit in columns (left to right); deps and loop refer to card indexes.
+export const FLOW_TEMPLATES = [
+  {
+    id: "task-check-loop",
+    label: "Task → Check (Loop)",
+    cards: [
+      { type: "task", title: "Implementar etapa", col: 0 },
+      { type: "check", title: "Gate de qualidade", col: 1 },
+    ],
+    deps: [[0, 1]],
+    loop: { gate: 1, entry: 0, until: "Checks e validação passando", maxIterations: 5 },
+  },
+  {
+    id: "fix-check-loop",
+    label: "Fix → Check (Loop)",
+    cards: [
+      { type: "fix", title: "Corrigir problema", col: 0 },
+      { type: "check", title: "Validar correção", col: 1 },
+    ],
+    deps: [[0, 1]],
+    loop: { gate: 1, entry: 0, until: "Bug resolvido sem regressões", maxIterations: 5 },
+  },
+  {
+    id: "feature-parallel-check",
+    label: "Feature → 2 Tasks → Check (Loop)",
+    cards: [
+      { type: "feature", title: "Definir contrato / escopo", col: 0 },
+      { type: "task", title: "Implementar backend", col: 1 },
+      { type: "task", title: "Implementar frontend", col: 1 },
+      { type: "check", title: "Validação integrada E2E", col: 2 },
+    ],
+    deps: [[0, 1], [0, 2], [1, 3], [2, 3]],
+    loop: { gate: 3, entry: 0, until: "Fluxo integrado validado", maxIterations: 5 },
+  },
+  {
+    id: "idea-feature-task",
+    label: "Idea → Feature → Task",
+    cards: [
+      { type: "idea", title: "Explorar ideia", col: 0 },
+      { type: "feature", title: "Especificar feature", col: 1 },
+      { type: "task", title: "Implementar", col: 2 },
+    ],
+    deps: [[0, 1], [1, 2]],
+  },
 ];
 
 export const CARD_STATUSES = [
@@ -1123,20 +1171,9 @@ export function findFreeSpot(board, viewportWidth = 360, newHeight = 168) {
   return { x: ox + 24, y: oy + 24 };
 }
 
-export async function createCard(space, fields, viewportWidth = 360) {
-  const board = getCachedBoard(space);
-  if (!board) return null;
-  pushBoardHistory(board);
-  const estHeight = estimateCardHeight({ title: fields.title, body: fields.body });
-  const spot =
-    typeof fields.x === "number" && typeof fields.y === "number"
-      ? {
-          x: snapGrid(fields.x),
-          y: snapGrid(fields.y),
-        }
-      : findFreeSpot(board, viewportWidth, estHeight);
+function buildCard(board, fields, spot) {
   const now = new Date().toISOString();
-  const card = {
+  return {
     id: `card_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     code: nextCardCode(board),
     type: CARD_TYPES.some((t) => t.key === fields.type) ? fields.type : "idea",
@@ -1152,6 +1189,106 @@ export async function createCard(space, fields, viewportWidth = 360) {
     createdAt: now,
     updatedAt: now,
   };
+}
+
+function newEdgeId() {
+  return `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function buildLoopEdge(board, fromId, toId, options = {}) {
+  return {
+    id: newEdgeId(),
+    from: fromId,
+    to: toId,
+    kind: "loop",
+    loopId: options.loopId || nextLoopCode(board),
+    until: String(options.until ?? "").trim(),
+    iteration: Math.max(1, Number(options.iteration) || 1),
+    maxIterations: Math.max(1, Number(options.maxIterations) || DEFAULT_LOOP_MAX),
+    passed: false,
+    history: [],
+  };
+}
+
+// First spot, from the top of the visible viewport, where a whole block overlaps no active card.
+function findFreeBlock(board, viewportWidth, width, height) {
+  const cz = clampZoom(board.zoom ?? 1);
+  const ox = snapGrid(-board.pan.x / cz + 16);
+  const oy = snapGrid(-board.pan.y / cz + 16);
+  const maxX = ox + Math.max(0, viewportWidth / cz - width - 32);
+  const taken = board.cards
+    .filter((c) => !c.archived)
+    .map((c) => ({ x: c.x, y: c.y, h: estimateCardHeight(c) }));
+  const isFree = (x, y) =>
+    !taken.some((c) => rectOverlaps(x, y, width, height, c.x, c.y, CARD_WIDTH, c.h, 32));
+  const bottom = taken.reduce((max, c) => Math.max(max, c.y + c.h), oy);
+  for (let y = oy; y <= bottom; y += 40) {
+    for (let x = ox; x <= maxX; x += CARD_WIDTH + CARD_GAP_X) {
+      const spot = { x: snapGrid(x), y: snapGrid(y) };
+      if (isFree(spot.x, spot.y)) return spot;
+    }
+  }
+  // Below everything (or the viewport top on an empty board).
+  return { x: ox, y: taken.length ? snapGrid(bottom + COMPONENT_GAP_Y) : oy };
+}
+
+// Creates every card and edge of a template as a single undo step.
+export async function createFlowTemplate(space, templateId, viewportWidth = 360) {
+  const board = getCachedBoard(space);
+  const template = FLOW_TEMPLATES.find((item) => item.id === templateId);
+  if (!board || !template) return null;
+
+  const heights = template.cards.map((spec) => estimateCardHeight(spec));
+  const columns = [];
+  template.cards.forEach((spec, i) => (columns[spec.col] ??= []).push(i));
+  const columnHeights = columns.map(
+    (list) => list.reduce((sum, i) => sum + heights[i], 0) + FLOW_GAP_Y * (list.length - 1),
+  );
+  const tallest = Math.max(...columnHeights);
+  const headroom = template.loop ? LOOP_HEADROOM : 0;
+  const blockWidth = columns.length * CARD_WIDTH + (columns.length - 1) * FLOW_GAP_X;
+  const origin = findFreeBlock(board, viewportWidth, blockWidth, headroom + tallest);
+
+  // Shorter columns are centered against the tallest one.
+  const spots = [];
+  columns.forEach((list, col) => {
+    let y = origin.y + headroom + (tallest - columnHeights[col]) / 2;
+    for (const i of list) {
+      spots[i] = { x: snapGrid(origin.x + col * (CARD_WIDTH + FLOW_GAP_X)), y: snapGrid(y) };
+      y += heights[i] + FLOW_GAP_Y;
+    }
+  });
+
+  pushBoardHistory(board);
+  const cards = template.cards.map((spec, i) => {
+    const card = buildCard(board, spec, spots[i]);
+    board.cards.push(card);
+    return card;
+  });
+  const edges = template.deps.map(([from, to]) => ({ id: newEdgeId(), from: cards[from].id, to: cards[to].id }));
+  if (template.loop) {
+    const { gate, entry, ...options } = template.loop;
+    edges.push(buildLoopEdge(board, cards[gate].id, cards[entry].id, options));
+  }
+  boardEdges(board).push(...edges);
+  wakeStoreListeners();
+  await Promise.all([saveBoard(board, space), ...cards.map((card) => syncCardMarkdown(board, card, space))]);
+  return { cards, edges };
+}
+
+export async function createCard(space, fields, viewportWidth = 360) {
+  const board = getCachedBoard(space);
+  if (!board) return null;
+  pushBoardHistory(board);
+  const estHeight = estimateCardHeight({ title: fields.title, body: fields.body });
+  const spot =
+    typeof fields.x === "number" && typeof fields.y === "number"
+      ? {
+          x: snapGrid(fields.x),
+          y: snapGrid(fields.y),
+        }
+      : findFreeSpot(board, viewportWidth, estHeight);
+  const card = buildCard(board, fields, spot);
   board.cards.push(card);
   wakeStoreListeners();
   await Promise.all([saveBoard(board, space), syncCardMarkdown(board, card, space)]);
@@ -1311,23 +1448,8 @@ export async function connectCards(space, fromId, toId, options = {}) {
   pushBoardHistory(board);
   const isLoop = options.kind === "loop" || (options.kind !== "dep" && hasDepPath(board, toId, fromId));
   const edge = isLoop
-    ? {
-        id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        from: fromId,
-        to: toId,
-        kind: "loop",
-        loopId: options.loopId || nextLoopCode(board),
-        until: String(options.until ?? "").trim(),
-        iteration: Math.max(1, Number(options.iteration) || 1),
-        maxIterations: Math.max(1, Number(options.maxIterations) || DEFAULT_LOOP_MAX),
-        passed: false,
-        history: [],
-      }
-    : {
-        id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        from: fromId,
-        to: toId,
-      };
+    ? buildLoopEdge(board, fromId, toId, options)
+    : { id: newEdgeId(), from: fromId, to: toId };
   edges.push(edge);
   wakeStoreListeners();
   const touched = isLoop ? computeLoopNodes(board, edge) : [fromCard, toCard];
