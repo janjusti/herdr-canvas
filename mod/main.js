@@ -2,7 +2,7 @@
 import * as fs from "fs/promises";
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking } from "herdr";
+import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking, window as appWindow } from "herdr";
 import {
   CARD_WIDTH,
   GRID_SNAP,
@@ -94,6 +94,196 @@ function evalCubic(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t) {
   ];
 }
 
+function evalCubicTangent(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t) {
+  const mt = 1 - t;
+  const dx =
+    3 * mt * mt * (c1x - x0) +
+    6 * mt * t * (c2x - c1x) +
+    3 * t * t * (x1 - c2x);
+  const dy =
+    3 * mt * mt * (c1y - y0) +
+    6 * mt * t * (c2y - c1y) +
+    3 * t * t * (y1 - c2y);
+  const len = Math.hypot(dx, dy);
+  if (len > 1e-4) return [dx / len, dy / len];
+  const flen = Math.hypot(x1 - x0, y1 - y0) || 1;
+  return [(x1 - x0) / flen, (y1 - y0) / flen];
+}
+
+function buildTaperedWavePolygon(g, t0, t1, waveStart, waveLen, maxHalfW, steps = 12) {
+  const left = [];
+  const right = [];
+  for (let s = 0; s <= steps; s++) {
+    const ts = t0 + ((t1 - t0) * s) / steps;
+    const [px, py] = evalCubic(g.x0, g.y0, g.c1x, g.c1y, g.c2x, g.c2y, g.lx1, g.ly1, ts);
+    const [tx, ty] = evalCubicTangent(g.x0, g.y0, g.c1x, g.c1y, g.c2x, g.c2y, g.lx1, g.ly1, ts);
+    const nx = -ty;
+    const ny = tx;
+    const u = Math.max(0, Math.min(1, (ts - waveStart) / waveLen));
+    const endClip = Math.max(0, Math.min(1, ts / 0.06, (0.96 - ts) / 0.06));
+    const profile = Math.pow(Math.sin(Math.PI * u), 1.25) * endClip;
+    const r = maxHalfW * profile;
+    left.push([px + nx * r, py + ny * r]);
+    right.push([px - nx * r, py - ny * r]);
+  }
+  const poly = new Array(left.length + right.length);
+  for (let i = 0; i < left.length; i++) poly[i] = left[i];
+  for (let i = 0; i < right.length; i++) poly[left.length + i] = right[right.length - 1 - i];
+  return poly;
+}
+
+function alphaByteHex(factor) {
+  return Math.max(0, Math.min(255, Math.round(factor * 255)))
+    .toString(16)
+    .padStart(2, "0");
+}
+
+let CACHED_UNIT_RECT = null;
+function getUnitRectPath() {
+  if (!CACHED_UNIT_RECT) {
+    CACHED_UNIT_RECT = PathBuilder.fill()
+      .move_to("0%", "0%")
+      .line_to("100%", "0%")
+      .line_to("100%", "100%")
+      .line_to("0%", "100%")
+      .close()
+      .build();
+  }
+  return CACHED_UNIT_RECT;
+}
+
+function featheredGlowStrip(color, centerAlphaHex, widthPx, heightPx = null) {
+  const transparent = withAlpha(color, "00");
+  const center = withAlpha(color, centerAlphaHex);
+  const canGrad =
+    typeof window?.paint_path === "function" && typeof Background?.linear_gradient === "function";
+  if (!canGrad) {
+    const fallback = div().w(widthPx).bg(center);
+    return heightPx !== null ? fallback.h(heightPx) : fallback.h_full();
+  }
+  const rect = getUnitRectPath();
+  const halfW = Math.max(2, Math.round(widthPx / 2));
+  const row = h_flex().w(halfW * 2);
+  if (heightPx !== null) row.h(heightPx);
+  else row.h_full();
+  return row
+    .child(
+      div()
+        .relative()
+        .w(halfW)
+        .h_full()
+        .child(
+          window
+            .paint_path(rect, Background.linear_gradient(90, transparent, center))
+            .absolute()
+            .inset_0(),
+        ),
+    )
+    .child(
+      div()
+        .relative()
+        .w(halfW)
+        .h_full()
+        .child(
+          window
+            .paint_path(rect, Background.linear_gradient(90, center, transparent))
+            .absolute()
+            .inset_0(),
+        ),
+    );
+}
+
+const FLOW_CHANNELS = new Map();
+let flowChannelSeq = 0;
+
+class EdgeFlowLayer extends View {
+  init(p, cx) {
+    this.flowKey = p?.flowKey ?? null;
+    this.alive = true;
+    if (checking() || !this.flowKey) return;
+    cx.spawn(async (cx) => {
+      while (this.alive) {
+        const st = FLOW_CHANNELS.get(this.flowKey);
+        if (!st || !st.active || st.paused || !st.edges.length || appWindow()?.visible === false) {
+          await new Promise((resolve) => {
+            if (st) st.wake = resolve;
+            else resolve();
+          });
+          const cur = FLOW_CHANNELS.get(this.flowKey);
+          if (cur) cur.wake = null;
+          continue;
+        }
+        cx.notify();
+        await cx.sleep(33);
+      }
+    });
+  }
+
+  close() {
+    this.alive = false;
+    const st = FLOW_CHANNELS.get(this.flowKey);
+    if (st?.wake) {
+      const fn = st.wake;
+      st.wake = null;
+      fn();
+    }
+  }
+
+  render() {
+    const st = FLOW_CHANNELS.get(this.flowKey);
+    if (!st || !st.active || st.paused || !st.edges.length || typeof window?.paint_path !== "function") {
+      return div().size_full();
+    }
+
+    const period = 1900;
+    const phase = (Date.now() % period) / period;
+    const waveLen = 0.36;
+    const halfLen = waveLen / 2;
+    const center = -halfLen * 0.45 + phase * (0.96 + halfLen * 0.9);
+    const waveStart = center - halfLen;
+    const t0 = Math.max(0, waveStart);
+    const t1 = Math.min(0.96, center + halfLen);
+    if (t1 - t0 <= 0.015) return div().size_full();
+
+    const env = phase < 0.08 ? phase / 0.08 : phase > 0.92 ? (1 - phase) / 0.08 : 1;
+    if (env <= 0.02) return div().size_full();
+
+    const glowAlpha = alphaByteHex(0.28 * env);
+    const coreAlpha = alphaByteHex(0.94 * env);
+    const glowBuckets = new Map();
+    const coreBuckets = new Map();
+
+    for (let i = 0; i < st.edges.length; i++) {
+      const item = st.edges[i];
+      const g = item.geom;
+      const cz = item.cz || 1;
+      const baseColor = item.color;
+      const scale = Math.max(0.65, cz);
+      const glowHalfW = Math.max(3.4, 5.2 * scale);
+      const coreHalfW = Math.max(1.5, 2.3 * scale);
+      const glowColor = withAlpha(baseColor, glowAlpha);
+      const coreColor = withAlpha(baseColor, coreAlpha);
+
+      let gb = glowBuckets.get(glowColor);
+      if (!gb) { gb = PathBuilder.fill(); glowBuckets.set(glowColor, gb); }
+      gb.add_polygon(buildTaperedWavePolygon(g, t0, t1, waveStart, waveLen, glowHalfW, 12), true);
+
+      let cb = coreBuckets.get(coreColor);
+      if (!cb) { cb = PathBuilder.fill(); coreBuckets.set(coreColor, cb); }
+      cb.add_polygon(buildTaperedWavePolygon(g, t0, t1, waveStart, waveLen, coreHalfW, 12), true);
+    }
+
+    const paints = [];
+    for (const [color, builder] of glowBuckets.entries()) {
+      paints.push(window.paint_path(builder.build(), color).absolute().inset_0());
+    }
+    for (const [color, builder] of coreBuckets.entries()) {
+      paints.push(window.paint_path(builder.build(), color).absolute().inset_0());
+    }
+    return div().size_full().children(paints);
+  }
+}
+
 export default class Canvas extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -140,8 +330,15 @@ export default class Canvas extends View {
     this.boardsWatch = null;
     this.alive = true;
     this.handle = cx.focus_handle();
+    this.flowKey = null;
+    this.flowState = null;
+    this.flowLayer = null;
 
     if (checking()) return;
+    this.flowKey = `flow_${++flowChannelSeq}`;
+    this.flowState = { edges: [], active: false, paused: false, wake: null };
+    FLOW_CHANNELS.set(this.flowKey, this.flowState);
+    this.flowLayer = cx.new(EdgeFlowLayer, { flowKey: this.flowKey });
     if (this.isFullscreen) {
       setFullscreenOverlayId(this.overlayId || "canvas-fullscreen");
       cx.timer.after(20, () => {
@@ -156,6 +353,19 @@ export default class Canvas extends View {
 
   close() {
     this.alive = false;
+    if (this.flowState) {
+      this.flowState.active = false;
+      this.flowState.edges = [];
+      const fn = this.flowState.wake;
+      this.flowState.wake = null;
+      fn?.();
+    }
+    if (this.flowKey) {
+      FLOW_CHANNELS.delete(this.flowKey);
+      this.flowKey = null;
+    }
+    this.flowLayer?.release();
+    this.flowLayer = null;
     if (this.isFullscreen) {
       const myKey = this.overlayId || "canvas-fullscreen";
       if (getFullscreenOverlayId() === myKey) {
@@ -753,6 +963,7 @@ export default class Canvas extends View {
   renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting) {
     const paintElements = [];
     const midButtons = [];
+    const flowEdges = [];
     const byId = new Map(visibleCards.map((c) => [c.id, c]));
     const edges = boardEdges(board);
     const cz = this.boardZoom(board);
@@ -799,6 +1010,9 @@ export default class Canvas extends View {
         const width = isHovered || isFocus ? 2.5 : 2.1;
         if (canPaint) {
           paintElements.push(...this.paintGradientLoopArrow(geom, cFrom, cTo, width, alphaHex, cz, fillBuckets));
+          if (fromCard.status === "doing" && !passed) {
+            flowEdges.push({ geom, color: t.working, cz, isLoop: true });
+          }
         }
 
         if (geom.midX >= -60 && geom.midX <= stageW + 60 && geom.midY >= -32 && geom.midY <= stageH + 32) {
@@ -862,15 +1076,21 @@ export default class Canvas extends View {
 
       const geom = this.computeEdgeGeometry(rectFrom, rectTo, cz);
       const satisfied = fromCard.status === "done";
+      const fromDoing = fromCard.status === "doing";
       const color = isHovered
         ? t.ansi1
         : satisfied
           ? withAlpha(t.done, isFocus ? "eb" : "96")
-          : isFocus
-            ? t.accent
-            : withAlpha(t.muted, "9e");
-      const width = isHovered || isFocus ? 2.2 : 1.7;
+          : fromDoing
+            ? withAlpha(t.working, isFocus ? "eb" : "8c")
+            : isFocus
+              ? t.accent
+              : withAlpha(t.muted, "9e");
+      const width = isHovered || isFocus ? 2.2 : fromDoing ? 1.9 : 1.7;
       if (canPaint) {
+        if (fromDoing) {
+          flowEdges.push({ geom, color: t.working, cz, isLoop: false });
+        }
         const scaledStroke = Math.round(Math.max(1.1, width * Math.max(0.65, cz)) * 100) / 100;
         const sKey = `${color}|${scaledStroke}`;
         let sb = strokeBuckets.get(sKey);
@@ -994,7 +1214,7 @@ export default class Canvas extends View {
       }
     }
 
-    return { paintElements, midButtons };
+    return { paintElements, midButtons, flowEdges };
   }
 
   finishConnect(space, board, fromId, toId, cx) {
@@ -1091,9 +1311,11 @@ export default class Canvas extends View {
       .border_color(
         isConnectTarget || isConnectSrc || isRightDragging || isSelected || isMoving
           ? t.accent
-          : lod === "overview"
-            ? withAlpha(accent, "55")
-            : t.border,
+          : isDoing
+            ? withAlpha(t.working, "99")
+            : lod === "overview"
+              ? withAlpha(accent, "55")
+              : t.border,
       )
       .when(isRightDragging, (el) => el.border_dashed().opacity(0.6))
       .when(isDone && !isRightDragging, (el) => el.opacity(0.64))
@@ -1207,7 +1429,48 @@ export default class Canvas extends View {
           .rounded_t(innerRadius)
           .border_t(accentH)
           .border_color(accent),
-      );
+      )
+      // Native GPU animated energy flow passing across cards in 'doing' (zero JS re-render cost)
+      .when(isDoing && !isRightDragging, (el) => {
+        const sheenW = Math.max(24, Math.round(cardW * 0.56));
+        const topBeamW = Math.max(18, Math.round(cardW * 0.44));
+        return el
+          .child(
+            featheredGlowStrip(t.working, "1e", sheenW)
+              .absolute()
+              .top(0)
+              .bottom(0)
+              .left(-Math.round(sheenW * 0.7))
+              .loop("left", {
+                from: -Math.round(sheenW * 0.7),
+                to: Math.round(cardW - sheenW * 0.3),
+                period: 2400,
+                easing: "ease-in-out",
+              }),
+          )
+          .child(
+            featheredGlowStrip(t.working, "f0", topBeamW, accentH)
+              .absolute()
+              .top(0)
+              .left(-Math.round(topBeamW * 0.5))
+              .loop("left", {
+                from: -Math.round(topBeamW * 0.5),
+                to: Math.round(cardW - topBeamW * 0.5),
+                period: 2400,
+                easing: "ease-in-out",
+              }),
+          )
+          .child(
+            div()
+              .absolute()
+              .inset_0()
+              .rounded(innerRadius)
+              .border_1()
+              .border_color(t.working)
+              .opacity(0.25)
+              .loop("opacity", { from: 0.14, to: 0.85, period: 1800, easing: "ease-in-out" }),
+          );
+      });
 
     // Tier 3: Bird's-eye overview tile (10% - 37% zoom) — zero overlap, crisp macro map!
     if (lod === "overview") {
@@ -1240,7 +1503,10 @@ export default class Canvas extends View {
                   .flex_none()
                   .size(Math.max(4, Math.round(14 * cz)))
                   .rounded(4)
-                  .bg(statusColor),
+                  .bg(statusColor)
+                  .when(isDoing, (d) =>
+                    d.loop("opacity", { from: 0.3, to: 1, period: 1100, easing: "ease-in-out" }),
+                  ),
               ),
           )
           .when(showTitle, (el) =>
@@ -1322,7 +1588,10 @@ export default class Canvas extends View {
                   .flex_none()
                   .size(sc(8, 5))
                   .rounded(4)
-                  .bg(statusColor),
+                  .bg(statusColor)
+                  .when(isDoing, (d) =>
+                    d.loop("opacity", { from: 0.3, to: 1, period: 1100, easing: "ease-in-out" }),
+                  ),
               ),
           )
           .child(
@@ -1474,10 +1743,16 @@ export default class Canvas extends View {
                   cx.notify();
                 })
                 .child(
-                  div()
-                    .size(sc(6, 4))
-                    .rounded(sc(3, 2))
-                    .bg(statusColor),
+                  isDoing
+                    ? svg("mods/workspace-chrome/spinner.svg")
+                        .size(sc(10, 7))
+                        .flex_none()
+                        .text_color(t.working)
+                        .spin(900)
+                    : div()
+                        .size(sc(6, 4))
+                        .rounded(sc(3, 2))
+                        .bg(statusColor),
                 )
                 .child(
                   div()
@@ -1695,6 +1970,10 @@ export default class Canvas extends View {
 
     const t = theme();
     if (!this.isFullscreen && Boolean(getFullscreenOverlayId())) {
+      if (this.flowState) {
+        this.flowState.active = false;
+        this.flowState.edges = [];
+      }
       return v_flex()
         .id("canvas-root-paused")
         .size_full()
@@ -1794,7 +2073,17 @@ export default class Canvas extends View {
     const edgesView =
       board && !checking()
         ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting)
-        : { paintElements: [], midButtons: [] };
+        : { paintElements: [], midButtons: [], flowEdges: [] };
+    if (this.flowState) {
+      this.flowState.edges = edgesView.flowEdges ?? [];
+      this.flowState.active = this.flowState.edges.length > 0;
+      this.flowState.paused = isInteracting;
+      if (this.flowState.active && !this.flowState.paused && this.flowState.wake) {
+        const fn = this.flowState.wake;
+        this.flowState.wake = null;
+        fn();
+      }
+    }
 
     const filterChip = (id, label, active, color, onClick) =>
       h_flex()
@@ -2662,6 +2951,10 @@ export default class Canvas extends View {
           .children(board ? this.renderGrid(board, t) : [])
           // Directed dependency curves (GPU paths)
           .children(edgesView.paintElements)
+          // Animated energy pulses along outgoing edges of 'doing' cards (isolated retained child view)
+          .when(Boolean(this.flowLayer), (el) =>
+            el.child(div().absolute().inset_0().child(this.flowLayer)),
+          )
           // Cards layer (viewport-culled)
           .children(
             mountedCards.map((card) =>
