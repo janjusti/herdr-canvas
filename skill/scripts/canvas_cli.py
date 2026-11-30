@@ -1363,6 +1363,11 @@ def cmd_delete(args: argparse.Namespace) -> None:
         else:
             kept_edges.append(e)
     board["edges"] = kept_edges
+    # Canvas frames: forget the deleted card and drop frames left empty.
+    if isinstance(board.get("frames"), list):
+        for frame in board["frames"]:
+            frame["cardIds"] = [cid for cid in frame.get("cardIds") or [] if cid != card["id"]]
+        board["frames"] = [f for f in board["frames"] if f["cardIds"]]
     md = card_md_path(board, card)
     try:
         md.unlink()

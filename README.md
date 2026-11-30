@@ -8,6 +8,7 @@ Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o *
 - **Auto-Flow direcional**: organiza grafos de dependência da esquerda para a direita com minimização de cruzamentos e reserva automática de corredores para setas longas.
 - **Loops cíclicos (`gate ↺ entry`)**: feche um ciclo arrastando `○→` de um card posterior para um anterior — arco superior com gradiente de cor, condição de saída (`until`), limite de iterações (`max_iterations`, padrão `5`), histórico de rodadas no `.md` e comandos `loop` / `loop-retry` / `loop-pass`.
 - **Templates de mini-fluxo**: o botão **`Fluxo ▾`** cria, em um clique, cards já conectados (`Task → Check`, `Fix → Check`, `Feature → 2 Tasks → Check`, os três com loop, e `Idea → Feature → Task`) em uma área livre do board; um único `Ctrl+Z` desfaz o bloco inteiro.
+- **Frames (grupos nomeados)**: selecione cards e clique em **`Agrupar`** para criar uma área colorida ao fundo que acompanha os cards. Arraste o título para mover o bloco inteiro; duplo clique (ou `✎`) renomeia, troca a cor ou desagrupa sem apagar nada.
 - **Zoom & Fit-to-View**: `Ctrl+Scroll`, pinça, controles flutuantes (`−`, `100%`, `+`, `Fit`) e atalhos `+`, `-`, `0`, `F`.
 - **Multi-seleção & Arquivamento**: `Shift+clique` para selecionar vários cards, mover em grupo, arquivar/restaurar ou remover; filtro dedicado **`Arquivados`**.
 - **Imagens com `Ctrl+V`**: cole screenshots direto na descrição para inserir `[imagem N]` com preview abaixo, salvando tudo localmente em `~/.config/herdr-app/data/canvas/cards/<space>/refs/` (sem sujar o repositório do projeto).
@@ -58,6 +59,8 @@ cd herdr-canvas
 | Enviar referência p/ terminal (e vincular) | Arrastar card com botão direito até o terminal |
 | Focar ou desvincular o agente | Clique no pill do card, ou menu de contexto |
 | Multi-seleção | `Shift + clique` (`Ctrl+A` seleciona todos, `Esc` limpa) |
+| Agrupar em um Frame | Selecionar cards e clicar em `Agrupar` |
+| Mover / editar um Frame | Arrastar o título · duplo clique no título ou `✎` |
 | Conectar dependência / loop | Arrastar `○→` até outro card |
 | Zoom | `Ctrl + Scroll`, pinça, `+`, `-`, `0` (100%) e `F` (Fit) |
 | Buscar card | `/` ou `Ctrl + F` (`↑`/`↓` navegam, `Enter` foca em 100%, `Esc` fecha) |

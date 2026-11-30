@@ -22,6 +22,8 @@ import {
   buildLiveAgentMap,
   focusAgentTerminal,
   unassignCardAgent,
+  boardFrames,
+  createFrame,
   getFullscreenOverlayId,
   setFullscreenOverlayId,
   pushBoardHistory,
@@ -59,6 +61,7 @@ import {
 import { initEditor, renderEditor } from "./editor.js";
 import { initMenu, renderMenu } from "./menu.js";
 import { initTemplates, renderTemplates } from "./templates.js";
+import { initFrameEditor, renderFrameEditor } from "./frame_editor.js";
 import { initLoopEditor, renderLoopEditor } from "./loop_editor.js";
 
 const GRID_STEP = 120;
@@ -362,6 +365,10 @@ export default class Canvas extends View {
       initTemplates(this, p, cx);
       return;
     }
+    if (this.role === "frame") {
+      initFrameEditor(this, p, cx);
+      return;
+    }
 
     this.isFullscreen = Boolean(p.fullscreen);
     this.overlayId = p.overlay ?? null;
@@ -455,6 +462,8 @@ export default class Canvas extends View {
     this.bodyInput?.release();
     this.searchInput?.release();
     this.searchInput = null;
+    this.frameTitleInput?.release();
+    this.frameTitleInput = null;
   }
 
   toggleFullscreen(cx) {
@@ -727,6 +736,17 @@ export default class Canvas extends View {
         spaceId: space.id,
         viewportWidth: this.stageSize.width || this.size.width || 368,
       },
+    });
+  }
+
+  openFrameEditor(space, frame) {
+    if (!space || !frame) return;
+    openOverlay({
+      mod: "canvas",
+      kind: "dialog",
+      width: 380,
+      height: 240,
+      props: { role: "frame", spaceId: space.id, frameId: frame.id },
     });
   }
 
@@ -1039,6 +1059,10 @@ export default class Canvas extends View {
     const listIds = new Set(list.map((c) => c.id));
     if (loopEdges(board).some((e) => listIds.has(e.from) && listIds.has(e.to))) {
       minY -= 96;
+    }
+    // Room for frame titles above the topmost cards.
+    if (boardFrames(board).some((f) => f.cardIds?.some((id) => listIds.has(id)))) {
+      minY -= 48;
     }
     const contentW = Math.max(CARD_WIDTH, maxX - minX);
     const contentH = Math.max(120, maxY - minY);
@@ -2386,6 +2410,124 @@ export default class Canvas extends View {
     );
   }
 
+  // Frame areas sit behind edges and cards. Only their title pills take the mouse, so
+  // box-select and pan keep working over a frame's body.
+  renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search) {
+    const cz = this.boardZoom(board);
+    const byId = new Map(visibleCards.map((c) => [c.id, c]));
+    const padX = Math.max(12, Math.round(24 * cz));
+    const padTop = Math.max(28, Math.round(44 * cz));
+    const padBottom = Math.max(12, Math.round(22 * cz));
+    const radius = Math.max(6, Math.round(12 * cz));
+    const fontSize = Math.max(10.5, Math.min(13, Math.round(12.5 * Math.max(0.85, cz) * 10) / 10));
+    const pillH = Math.round(fontSize + 8);
+    const cullPad = 140;
+    const areas = [];
+    const titles = [];
+
+    for (const frame of boardFrames(board)) {
+      const members = (frame.cardIds ?? []).map((id) => byId.get(id)).filter(Boolean);
+      if (!members.length) continue;
+      const rects = members.map((c) => cardRectMap.get(c.id) ?? this.cardRect(c, board));
+      const x = Math.min(...rects.map((r) => r.x)) - padX;
+      const y = Math.min(...rects.map((r) => r.y)) - padTop;
+      const w = Math.max(...rects.map((r) => r.x + r.w)) + padX - x;
+      const h = Math.max(...rects.map((r) => r.y + r.h)) + padBottom - y;
+      if (x + w < -cullPad || x > stageW + cullPad || y + h < -cullPad || y > stageH + cullPad) continue;
+
+      const color = t[frame.colorKey] ?? t.accent;
+      const highlighted = search ? search.matchIds : impact?.allNodes;
+      const dimmed = Boolean(highlighted && !members.some((c) => highlighted.has(c.id)));
+
+      areas.push(
+        div()
+          .absolute()
+          .left(x)
+          .top(y)
+          .w(w)
+          .h(h)
+          .rounded(radius)
+          .bg(withAlpha(color, "12"))
+          .border_1()
+          .border_color(withAlpha(color, "55"))
+          .when(dimmed, (el) => el.opacity(0.22)),
+      );
+      titles.push(
+        h_flex()
+          .id(`frame-title-${frame.id}`)
+          .absolute()
+          .left(x + 6)
+          .top(y + Math.max(2, Math.round((padTop - pillH) / 2)))
+          // May overflow a tiny frame so the name stays readable when zoomed out.
+          .max_w(Math.max(160, w - 12))
+          .h(pillH)
+          .px(7)
+          .gap(5)
+          .items_center()
+          .rounded(6)
+          .bg(withAlpha(t.background, "e0"))
+          .border_1()
+          .border_color(withAlpha(color, "88"))
+          .text_size(fontSize)
+          .font_semibold()
+          .text_color(color)
+          .cursor_grab()
+          .when(dimmed, (el) => el.opacity(0.22))
+          .tooltip("Arraste para mover o grupo · Duplo clique para editar")
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            this.handle?.focus();
+            if (this.connectFromId) {
+              this.connectFromId = null;
+              this.hoveredCardId = null;
+              cx.notify();
+              return;
+            }
+            if (e.click_count === 2) {
+              this.cardDrag = null;
+              this.openFrameEditor(space, frame);
+              cx.notify();
+              return;
+            }
+            // Members hidden by filters move too, so the block stays together.
+            const memberIds = new Set(frame.cardIds);
+            const origPositions = new Map(
+              board.cards.filter((c) => memberIds.has(c.id)).map((c) => [c.id, { x: c.x, y: c.y }]),
+            );
+            this.selectedIds = new Set(members.map((c) => c.id));
+            this.cardDrag = {
+              cardId: members[0].id,
+              startMouse: e.position,
+              origPositions,
+              collapseOnNoMove: false,
+              moved: false,
+            };
+            cx.notify();
+          })
+          .child(div().min_w(0).truncate().child(frame.title || "Grupo"))
+          .child(div().flex_none().text_color(t.muted).child(`· ${members.length}`))
+          .child(
+            div()
+              .id(`frame-edit-${frame.id}`)
+              .flex_none()
+              .px(2)
+              .rounded(4)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Editar grupo")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openFrameEditor(space, frame);
+              })
+              .child("✎"),
+          ),
+      );
+    }
+    return [...areas, ...titles];
+  }
+
   renderGrid(board, t) {
     const cz = this.boardZoom(board);
     const worldStep = cz < 0.28 ? GRID_STEP * 4 : cz < 0.58 ? GRID_STEP * 2 : GRID_STEP;
@@ -2426,6 +2568,7 @@ export default class Canvas extends View {
     if (this.role === "menu") return renderMenu(this, p);
     if (this.role === "loop") return renderLoopEditor(this, p);
     if (this.role === "templates") return renderTemplates(this, p);
+    if (this.role === "frame") return renderFrameEditor(this, p);
 
     // Subscribe to shared rev so edits from editor/menu overlays refresh immediately.
     void currentCanvasRev();
@@ -3494,6 +3637,12 @@ export default class Canvas extends View {
           })
           // Subtle panning spatial grid
           .children(board ? this.renderGrid(board, t) : [])
+          // Named frames behind everything else
+          .children(
+            board
+              ? this.renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search)
+              : [],
+          )
           // Directed dependency curves (GPU paths)
           .children(edgesView.paintElements)
           // Animated 'doing' waves and one-shot unlock pulses on outgoing edges (isolated retained child view)
@@ -3535,7 +3684,8 @@ export default class Canvas extends View {
                 .id("canvas-selection-bar")
                 .absolute()
                 .left(10)
-                .bottom(10)
+                // In a narrow stage it sits above the zoom bar instead of beneath it.
+                .bottom(stageW < 600 ? 44 : 10)
                 .h(28)
                 .px(8)
                 .gap(6)
@@ -3553,9 +3703,11 @@ export default class Canvas extends View {
                     .font_semibold()
                     .text_color(t.accent)
                     .child(
-                      selectedList.length === 1
-                        ? "1 selecionado"
-                        : `${selectedList.length} selecionados`,
+                      stageW < 440
+                        ? `${selectedList.length} ✓`
+                        : selectedList.length === 1
+                          ? "1 selecionado"
+                          : `${selectedList.length} selecionados`,
                     ),
                 )
                 .child(div().w(1).h(12).bg(t.border))
@@ -3579,6 +3731,34 @@ export default class Canvas extends View {
                       this.toggleImpactFocus(cx);
                     })
                     .child("Cadeia"),
+                )
+                .when(!this.viewArchived, (bar) =>
+                  bar.child(
+                    div()
+                      .id("canvas-sel-group")
+                      .h(20)
+                      .px(7)
+                      .flex()
+                      .items_center()
+                      .rounded(5)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(t.foreground)
+                      .bg(t.raised)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .tooltip("Agrupar cards selecionados em um Frame nomeado")
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        const ids = [...this.selectedIds];
+                        cx.spawn(async (cx) => {
+                          const frame = await createFrame(space, ids);
+                          this.openFrameEditor(space, frame);
+                          cx.notify();
+                        });
+                      })
+                      .child("Agrupar"),
+                  ),
                 )
                 .child(
                   div()

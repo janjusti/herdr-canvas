@@ -84,6 +84,16 @@ export const FLOW_TEMPLATES = [
   },
 ];
 
+// Theme color keys a frame (named card group) can use.
+export const FRAME_COLORS = [
+  { key: "accent", label: "Accent" },
+  { key: "ansi4", label: "Azul" },
+  { key: "ansi2", label: "Verde" },
+  { key: "ansi5", label: "Roxo" },
+  { key: "ansi6", label: "Ciano" },
+  { key: "ansi1", label: "Vermelho" },
+];
+
 export const CARD_STATUSES = [
   { key: "todo", label: "Todo" },
   { key: "doing", label: "Doing" },
@@ -194,6 +204,7 @@ function makeBoardSnapshot(board, cardsOverride = null) {
   return {
     cards: cloneJson(cardsOverride ?? board.cards ?? []),
     edges: cloneJson(boardEdges(board)),
+    frames: cloneJson(boardFrames(board)),
     nextNum: Number(board.nextNum) || 1,
   };
 }
@@ -234,6 +245,8 @@ async function applyBoardSnapshot(board, space, snapshot) {
 
   board.cards = nextCards;
   board.edges = nextEdges;
+  // Snapshots taken before frames existed must not wipe them.
+  if (snapshot.frames) board.frames = cloneJson(snapshot.frames);
   board.nextNum = Math.max(Number(board.nextNum) || 1, Number(snapshot.nextNum) || 1);
   wakeStoreListeners();
 
@@ -633,6 +646,7 @@ function defaultBoard(space) {
     autoFlow: false,
     cards: [],
     edges: [],
+    frames: [],
   };
 }
 
@@ -640,6 +654,12 @@ export function boardEdges(board) {
   if (!board) return [];
   if (!Array.isArray(board.edges)) board.edges = [];
   return board.edges;
+}
+
+export function boardFrames(board) {
+  if (!board) return [];
+  if (!Array.isArray(board.frames)) board.frames = [];
+  return board.frames;
 }
 
 export function isLoopEdge(edge) {
@@ -1024,6 +1044,7 @@ export async function loadBoard(space) {
       autoFlow: Boolean(parsed?.autoFlow),
       cards: Array.isArray(parsed?.cards) ? parsed.cards : [],
       edges: Array.isArray(parsed?.edges) ? parsed.edges : [],
+      frames: Array.isArray(parsed?.frames) ? parsed.frames : [],
     };
     st.boards.set(space.id, board);
     return board;
@@ -1361,6 +1382,77 @@ export function focusAgentTerminal(address, hasPane) {
   run(hasPane ? "pane.focus" : "terminal.peek", { terminal: address });
 }
 
+// A card belongs to at most one frame; frames left without cards are dropped.
+function releaseCardsFromFrames(board, cardIds, keepFrameId = null) {
+  board.frames = boardFrames(board).filter((frame) => {
+    if (frame.id === keepFrameId) return true;
+    frame.cardIds = (frame.cardIds ?? []).filter((id) => !cardIds.has(id));
+    return frame.cardIds.length > 0;
+  });
+}
+
+function existingCardIds(board, cardIds) {
+  const known = new Set(board.cards.map((c) => c.id));
+  return [...new Set(cardIds ?? [])].filter((id) => known.has(id));
+}
+
+export async function createFrame(space, cardIds, title = "", colorKey = "") {
+  const board = getCachedBoard(space);
+  const ids = board ? existingCardIds(board, cardIds) : [];
+  if (!ids.length) return null;
+  pushBoardHistory(board);
+  releaseCardsFromFrames(board, new Set(ids));
+
+  const frames = boardFrames(board);
+  const titles = new Set(frames.map((f) => f.title));
+  let num = frames.length + 1;
+  while (titles.has(`Grupo ${num}`)) num += 1;
+  const frame = {
+    id: `frame_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    title: String(title).trim() || `Grupo ${num}`,
+    colorKey: colorKey || FRAME_COLORS[frames.length % FRAME_COLORS.length].key,
+    cardIds: ids,
+  };
+  frames.push(frame);
+  wakeStoreListeners();
+  await saveBoard(board, space);
+  return frame;
+}
+
+export async function updateFrame(space, frameId, patch) {
+  const board = getCachedBoard(space);
+  const frame = boardFrames(board).find((f) => f.id === frameId);
+  if (!frame) return null;
+  const next = {
+    title: String(patch.title ?? "").trim() || frame.title,
+    colorKey: FRAME_COLORS.some((c) => c.key === patch.colorKey) ? patch.colorKey : frame.colorKey,
+    cardIds: patch.cardIds ? existingCardIds(board, patch.cardIds) : (frame.cardIds ?? []),
+  };
+  const unchanged =
+    next.title === frame.title &&
+    next.colorKey === frame.colorKey &&
+    JSON.stringify(next.cardIds) === JSON.stringify(frame.cardIds);
+  if (unchanged) return frame;
+  pushBoardHistory(board);
+  releaseCardsFromFrames(board, new Set(next.cardIds), frame.id);
+  Object.assign(frame, next);
+  if (!frame.cardIds.length) board.frames = boardFrames(board).filter((f) => f !== frame);
+  wakeStoreListeners();
+  await saveBoard(board, space);
+  return frame;
+}
+
+// Removes only the grouping; its cards stay on the board.
+export async function deleteFrame(space, frameId) {
+  const board = getCachedBoard(space);
+  if (!boardFrames(board).some((f) => f.id === frameId)) return false;
+  pushBoardHistory(board);
+  board.frames = boardFrames(board).filter((f) => f.id !== frameId);
+  wakeStoreListeners();
+  await saveBoard(board, space);
+  return true;
+}
+
 export async function deleteCard(space, cardId) {
   return (await deleteCards(space, [cardId])) > 0;
 }
@@ -1378,6 +1470,7 @@ export async function deleteCards(space, cardIds) {
   if (!removed.length) return 0;
   pushBoardHistory(board);
   board.cards = kept;
+  releaseCardsFromFrames(board, idSet);
   const edges = boardEdges(board);
   const touchedIds = new Set();
   board.edges = edges.filter((e) => {
