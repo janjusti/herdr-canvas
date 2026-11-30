@@ -18,6 +18,7 @@ import {
   clearDragState,
   getCachedBoard,
   getBoardGraphIndex,
+  computeImpactChain,
   getFullscreenOverlayId,
   setFullscreenOverlayId,
   pushBoardHistory,
@@ -394,6 +395,7 @@ export default class Canvas extends View {
     this.searchQuery = "";
     this.searchIndex = 0;
     this.searchInput = null;
+    this.impactFocus = false;
 
     if (checking()) return;
     this.initSearchInput();
@@ -580,6 +582,7 @@ export default class Canvas extends View {
     this.hoveredCardId = null;
     this.hoveredEdgeId = null;
     this.resetSearch();
+    this.impactFocus = false;
     this.cardScreenHeights.clear();
     this.cardWorldHeights.clear();
     this.resetUnlockTracking();
@@ -789,6 +792,12 @@ export default class Canvas extends View {
     this.cardScreenHeights.clear();
     this.lastMeasuredZoom = zoom;
     this.schedulePanSave(board, space, cx);
+    cx.notify();
+  }
+
+  toggleImpactFocus(cx) {
+    this.impactFocus = !this.impactFocus;
+    this.handle?.focus();
     cx.notify();
   }
 
@@ -1261,7 +1270,7 @@ export default class Canvas extends View {
     return elements;
   }
 
-  renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting) {
+  renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting, impact = null) {
     const paintElements = [];
     const midButtons = [];
     const flowEdges = [];
@@ -1290,6 +1299,10 @@ export default class Canvas extends View {
       const rectTo = cardRectMap.get(toCard.id) ?? this.cardRect(toCard, board, graphIndex);
       const isHovered = this.hoveredEdgeId === edge.id;
       const isFocus = this.selectedIds.has(edge.from) || this.selectedIds.has(edge.to);
+      const inChain = Boolean(
+        impact && (isLoopEdge(edge) ? impact.loopEdgeIds : impact.edgeIds).has(edge.id),
+      );
+      const offChain = Boolean(impact) && !inChain;
 
       if (isLoopEdge(edge)) {
         const cycleCards = (graphIndex.loopNodesByEdgeId.get(edge.id) ?? []).filter((c) => byId.has(c.id));
@@ -1308,11 +1321,11 @@ export default class Canvas extends View {
         const passed = Boolean(edge.passed || fromCard.status === "done");
         const cFrom = passed ? t.done : fromAccent;
         const cTo = passed ? t.done : toAccent;
-        const alphaHex = isHovered || isFocus ? "ff" : passed ? "b8" : "d8";
-        const width = isHovered || isFocus ? 2.5 : 2.1;
+        const alphaHex = isHovered ? "ff" : offChain ? "24" : inChain || isFocus ? "ff" : passed ? "b8" : "d8";
+        const width = isHovered ? 2.5 : inChain ? 2.2 : isFocus ? 2.5 : 2.1;
         if (canPaint) {
           paintElements.push(...this.paintGradientLoopArrow(geom, cFrom, cTo, width, alphaHex, cz, fillBuckets));
-          if (fromCard.status === "doing" && !passed) {
+          if (fromCard.status === "doing" && !passed && !offChain) {
             flowEdges.push({ geom, color: t.working, cz, isLoop: true });
           }
         }
@@ -1350,6 +1363,7 @@ export default class Canvas extends View {
               .text_color(midColor)
               .shadow_sm()
               .cursor_pointer()
+              .when(offChain && !isHovered, (el) => el.opacity(0.22))
               .tooltip(
                 `Loop ${edge.loopId || "L-01"} (#${fromCard.code} ↺ #${toCard.code}) · Iteração ${iter}/${maxIter}${condTip} · Clique p/ configurar`,
               )
@@ -1379,21 +1393,24 @@ export default class Canvas extends View {
       const geom = this.computeEdgeGeometry(rectFrom, rectTo, cz);
       const satisfied = fromCard.status === "done";
       const fromDoing = fromCard.status === "doing";
+      const emphasized = inChain || isFocus;
       const color = isHovered
         ? t.ansi1
-        : satisfied
-          ? withAlpha(t.done, isFocus ? "eb" : "96")
-          : fromDoing
-            ? withAlpha(t.working, isFocus ? "eb" : "8c")
-            : isFocus
-              ? t.accent
-              : withAlpha(t.muted, "9e");
-      const width = isHovered || isFocus ? 2.2 : fromDoing ? 1.9 : 1.7;
+        : offChain
+          ? withAlpha(t.muted, "22")
+          : satisfied
+            ? withAlpha(t.done, emphasized ? "eb" : "96")
+            : fromDoing
+              ? withAlpha(t.working, emphasized ? "eb" : "8c")
+              : emphasized
+                ? t.accent
+                : withAlpha(t.muted, "9e");
+      const width = isHovered ? 2.2 : offChain ? 1.2 : emphasized ? 2.2 : fromDoing ? 1.9 : 1.7;
       if (canPaint) {
-        if (fromDoing) {
+        if (fromDoing && !offChain) {
           flowEdges.push({ geom, color: t.working, cz, isLoop: false });
         }
-        const pulse = this.unlockPulses.get(edge.id);
+        const pulse = offChain ? null : this.unlockPulses.get(edge.id);
         if (pulse) pulses.push({ ...pulse, geom, color: t.done, cz });
         const scaledStroke = Math.round(Math.max(1.1, width * Math.max(0.65, cz)) * 100) / 100;
         const sKey = `${color}|${scaledStroke}`;
@@ -1569,7 +1586,7 @@ export default class Canvas extends View {
     cx.notify();
   }
 
-  renderCard(card, board, space, t, drag, graphIndex, rect, search = null) {
+  renderCard(card, board, space, t, drag, graphIndex, rect, search = null, impact = null) {
     const cz = this.boardZoom(board);
     const lod = cz < 0.38 ? "overview" : cz < 0.68 ? "compact" : "full";
     const sc = (v, min = 1) => Math.max(min, Math.round(v * cz));
@@ -1588,6 +1605,12 @@ export default class Canvas extends View {
     const isDoing = card.status === "doing";
     const isSearchMatch = search?.activeId === card.id;
     const isSearchDimmed = Boolean(search && !search.matchIds.has(card.id));
+    const isOffChain = Boolean(impact && !impact.allNodes.has(card.id));
+    const isUpstream = Boolean(impact?.upstream.has(card.id));
+    const chainBorder =
+      !isDoing && (isUpstream || impact?.downstream.has(card.id))
+        ? withAlpha(isUpstream && !isDone ? t.working : t.accent, "80")
+        : null;
     const checks = graphIndex.checklistByCardId.get(card.id) ?? null;
     const blockers = !isDone ? (graphIndex.blockersByCardId.get(card.id) ?? []) : [];
     const cardLoops = graphIndex.loopsByCardId.get(card.id) ?? [];
@@ -1618,15 +1641,18 @@ export default class Canvas extends View {
       .border_color(
         isConnectTarget || isConnectSrc || isRightDragging || isSelected || isMoving || isSearchMatch
           ? t.accent
-          : isDoing
-            ? withAlpha(t.working, "99")
-            : lod === "overview"
-              ? withAlpha(accent, "55")
-              : t.border,
+          : chainBorder
+            ? chainBorder
+            : isDoing
+              ? withAlpha(t.working, "99")
+              : lod === "overview"
+                ? withAlpha(accent, "55")
+                : t.border,
       )
       .when(isRightDragging, (el) => el.border_dashed().opacity(0.6))
       .when(isDone && !isRightDragging && !isSearchMatch, (el) => el.opacity(0.64))
       .when(isSearchDimmed, (el) => el.opacity(0.24))
+      .when(isOffChain && !isRightDragging, (el) => el.opacity(0.2))
       .when(isMoving, (el) => el.shadow_lg().cursor_grabbing())
       .when(Boolean(connectSrc && connectSrc !== card.id), (el) => el.cursor_pointer())
       .when(!isMoving && !connectSrc, (el) => el.shadow_sm().cursor_grab())
@@ -2385,9 +2411,21 @@ export default class Canvas extends View {
     if (board && this.transitionsReady && !checking()) {
       this.trackUnlockTransitions(board, graphIndex);
     }
+    const searchMatches = this.searchOpen ? searchCards(visibleCards, this.searchQuery) : [];
+    const searchIndex = Math.max(0, Math.min(this.searchIndex, searchMatches.length - 1));
+    const search =
+      this.searchOpen && this.searchQuery.trim()
+        ? { matchIds: new Set(searchMatches.map((c) => c.id)), activeId: searchMatches[searchIndex]?.id ?? null }
+        : null;
+
+    // An active search query takes precedence over the impact chain highlight.
+    const impact =
+      board && !search && this.impactFocus && this.selectedIds.size > 0
+        ? computeImpactChain(board, this.selectedIds)
+        : null;
     const edgesView =
       board && !checking()
-        ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting)
+        ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting, impact)
         : { paintElements: [], midButtons: [], flowEdges: [], pulses: [] };
     if (this.flowState) {
       const prevActive = this.flowState.active;
@@ -2403,13 +2441,6 @@ export default class Canvas extends View {
         }
       }
     }
-
-    const searchMatches = this.searchOpen ? searchCards(visibleCards, this.searchQuery) : [];
-    const searchIndex = Math.max(0, Math.min(this.searchIndex, searchMatches.length - 1));
-    const search =
-      this.searchOpen && this.searchQuery.trim()
-        ? { matchIds: new Set(searchMatches.map((c) => c.id)), activeId: searchMatches[searchIndex]?.id ?? null }
-        : null;
 
     const filterChip = (id, label, active, color, onClick) =>
       h_flex()
@@ -2487,6 +2518,13 @@ export default class Canvas extends View {
           this.hoveredCardId = null;
           cx.stop_propagation();
           cx.notify();
+        } else if (key === "escape" && this.impactFocus && this.selectedIds.size > 0) {
+          this.impactFocus = false;
+          cx.stop_propagation();
+          cx.notify();
+        } else if (key === "i" && !mod && !alt && this.selectedIds.size > 0) {
+          cx.stop_propagation();
+          this.toggleImpactFocus(cx);
         } else if (key === "escape" && this.selectedIds.size > 0) {
           this.selectedIds.clear();
           cx.stop_propagation();
@@ -3311,7 +3349,7 @@ export default class Canvas extends View {
           // Cards layer (viewport-culled)
           .children(
             mountedCards.map((card) =>
-              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id), search),
+              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id), search, impact),
             ),
           )
           // Clickable edge midpoint remove buttons
@@ -3367,6 +3405,27 @@ export default class Canvas extends View {
                     ),
                 )
                 .child(div().w(1).h(12).bg(t.border))
+                .child(
+                  div()
+                    .id("canvas-sel-impact")
+                    .h(20)
+                    .px(7)
+                    .flex()
+                    .items_center()
+                    .rounded(5)
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(this.impactFocus ? t.accent : t.foreground)
+                    .bg(this.impactFocus ? withAlpha(t.accent, "2e") : t.raised)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(this.impactFocus ? withAlpha(t.accent, "40") : t.hover))
+                    .tooltip("Destacar cadeia de impacto: upstream, downstream e loops (tecla I)")
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      this.toggleImpactFocus(cx);
+                    })
+                    .child("Cadeia"),
+                )
                 .child(
                   div()
                     .id("canvas-sel-archive")

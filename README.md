@@ -57,6 +57,7 @@ cd herdr-canvas
 | Conectar dependência / loop | Arrastar `○→` até outro card |
 | Zoom | `Ctrl + Scroll`, pinça, `+`, `-`, `0` (100%) e `F` (Fit) |
 | Buscar card | `/` ou `Ctrl + F` (`↑`/`↓` navegam, `Enter` foca em 100%, `Esc` fecha) |
+| Cadeia de impacto | `I` com card selecionado, ou botão `Cadeia` (upstream, downstream e loops; `Esc` desliga) |
 | Colar imagem na descrição | `Ctrl + V` (ou `Ctrl + Shift + V`) dentro do editor |
 
 ## CLI (`herdr-canvas`)

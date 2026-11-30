@@ -648,9 +648,9 @@ function boardIndexSignature(board) {
   return sig;
 }
 
-function walkGraph(start, adj) {
-  const seen = new Set([start]);
-  const q = [start];
+function walkGraph(starts, adj) {
+  const seen = new Set(starts);
+  const q = [...seen];
   let head = 0;
   while (head < q.length) {
     const u = q[head++];
@@ -672,8 +672,8 @@ function computeLoopNodesWithAdj(byId, fwdAdj, revAdj, edge) {
   const gateId = edge?.from;
   if (!entryId || !gateId || !byId.has(entryId) || !byId.has(gateId)) return [];
 
-  const fwd = walkGraph(entryId, fwdAdj);
-  const bwd = walkGraph(gateId, revAdj);
+  const fwd = walkGraph([entryId], fwdAdj);
+  const bwd = walkGraph([gateId], revAdj);
   const inCycle = new Set([entryId, gateId]);
   for (const id of fwd) {
     if (bwd.has(id)) inCycle.add(id);
@@ -716,6 +716,8 @@ export function getBoardGraphIndex(board) {
       byId: new Map(),
       deps: [],
       loops: [],
+      fwdAdj: new Map(),
+      revAdj: new Map(),
       loopNodesByEdgeId: new Map(),
       loopsByCardId: new Map(),
       blockersByCardId: new Map(),
@@ -831,6 +833,8 @@ export function getBoardGraphIndex(board) {
     byId,
     deps,
     loops,
+    fwdAdj,
+    revAdj,
     loopNodesByEdgeId,
     loopsByCardId,
     blockersByCardId,
@@ -863,6 +867,43 @@ export function computeLoopNodes(board, edge) {
 export function computeCardLoops(board, cardId) {
   if (!board || !cardId) return [];
   return getBoardGraphIndex(board).loopsByCardId.get(cardId) ?? [];
+}
+
+// Everything the seed card(s) depend on (upstream), unblock (downstream) or share a loop with.
+export function computeImpactChain(board, seedCardIds) {
+  const idx = getBoardGraphIndex(board);
+  const requested = typeof seedCardIds === "string" ? [seedCardIds] : [...(seedCardIds ?? [])];
+  const seeds = new Set(requested.filter((id) => idx.byId.has(id)));
+  const reachUp = walkGraph(seeds, idx.revAdj);
+  const reachDown = walkGraph(seeds, idx.fwdAdj);
+  const upstream = new Set([...reachUp].filter((id) => !seeds.has(id)));
+  const downstream = new Set([...reachDown].filter((id) => !seeds.has(id)));
+  const allNodes = new Set([...seeds, ...upstream, ...downstream]);
+
+  const loopEdgeIds = new Set();
+  const cycles = [];
+  for (const loop of idx.loops) {
+    const cycle = idx.loopNodesByEdgeId.get(loop.id) ?? [];
+    if (!cycle.some((c) => seeds.has(c.id))) continue;
+    const cycleIds = new Set(cycle.map((c) => c.id));
+    loopEdgeIds.add(loop.id);
+    cycles.push(cycleIds);
+    for (const id of cycleIds) allNodes.add(id);
+  }
+
+  const edgeIds = new Set();
+  const upstreamEdgeIds = new Set();
+  const downstreamEdgeIds = new Set();
+  for (const e of idx.deps) {
+    if (e.from === e.to || !idx.byId.has(e.from) || !idx.byId.has(e.to)) continue;
+    const isUp = reachUp.has(e.to);
+    const isDown = reachDown.has(e.from);
+    if (isUp) upstreamEdgeIds.add(e.id);
+    if (isDown) downstreamEdgeIds.add(e.id);
+    if (isUp || isDown || cycles.some((ids) => ids.has(e.from) && ids.has(e.to))) edgeIds.add(e.id);
+  }
+
+  return { seeds, upstream, downstream, allNodes, edgeIds, upstreamEdgeIds, downstreamEdgeIds, loopEdgeIds };
 }
 
 export function incomingCards(board, cardId) {
