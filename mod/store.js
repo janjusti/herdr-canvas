@@ -117,8 +117,19 @@ function storeState() {
     lastSelfBoardWrite: new Map(),
     waiters: new Set(),
     actions: [],
+    fullscreenOverlayId: null,
     rev: 0,
   });
+}
+
+export function getFullscreenOverlayId() {
+  return storeState().fullscreenOverlayId ?? null;
+}
+
+export function setFullscreenOverlayId(id) {
+  const st = storeState();
+  st.fullscreenOverlayId = id ?? null;
+  wakeStoreListeners();
 }
 
 export function enqueuePanelAction(action) {

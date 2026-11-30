@@ -2,7 +2,7 @@
 import * as fs from "fs/promises";
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, theme, settings, props, openOverlay, watchFolder, notify, checking } from "herdr";
+import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking } from "herdr";
 import {
   CARD_WIDTH,
   GRID_SNAP,
@@ -18,6 +18,8 @@ import {
   clearDragState,
   getCachedBoard,
   getBoardGraphIndex,
+  getFullscreenOverlayId,
+  setFullscreenOverlayId,
   boardEdges,
   isLoopEdge,
   loopEdges,
@@ -109,11 +111,13 @@ export default class Canvas extends View {
       return;
     }
 
+    this.isFullscreen = Boolean(p.fullscreen);
+    this.overlayId = p.overlay ?? null;
     this.spaceId = null;
     this.selectedIds = new Set();
-    this.filterType = "all";
-    this.hideDone = false;
-    this.viewArchived = false;
+    this.filterType = p.filterType ?? "all";
+    this.hideDone = Boolean(p.hideDone);
+    this.viewArchived = Boolean(p.viewArchived);
     this.size = { width: 368, height: 600 };
     this.stageSize = { width: 368, height: 500 };
     this.panelBounds = null;
@@ -138,6 +142,12 @@ export default class Canvas extends View {
     this.handle = cx.focus_handle();
 
     if (checking()) return;
+    if (this.isFullscreen) {
+      setFullscreenOverlayId(this.overlayId || "canvas-fullscreen");
+      cx.timer.after(20, () => {
+        if (this.alive) this.handle?.focus();
+      });
+    }
     this.startBoardsWatch(cx);
     this.startStoreListener(cx);
     const active = spaces().find((s) => s.active);
@@ -146,6 +156,12 @@ export default class Canvas extends View {
 
   close() {
     this.alive = false;
+    if (this.isFullscreen) {
+      const myKey = this.overlayId || "canvas-fullscreen";
+      if (getFullscreenOverlayId() === myKey) {
+        setFullscreenOverlayId(null);
+      }
+    }
     this.panSaveTimer?.cancel?.();
     this.panSaveTimer = null;
     this.pendingDragNotifyTimer?.cancel?.();
@@ -154,6 +170,41 @@ export default class Canvas extends View {
     this.stopBoardsWatch();
     this.titleInput?.release();
     this.bodyInput?.release();
+  }
+
+  toggleFullscreen(cx) {
+    if (checking()) return;
+    if (this.isFullscreen) {
+      const oid = this.overlayId ?? props()?.overlay;
+      setFullscreenOverlayId(null);
+      if (oid) closeOverlay(oid);
+      return;
+    }
+    const existing = getFullscreenOverlayId();
+    if (existing) {
+      setFullscreenOverlayId(null);
+      closeOverlay(existing);
+      cx.notify();
+      return;
+    }
+    const id = openOverlay({
+      mod: "canvas",
+      kind: "window",
+      key: "canvas-fullscreen",
+      frame: "none",
+      width: 1,
+      height: 1,
+      at: { x: 0, y: 0 },
+      props: {
+        role: "panel",
+        fullscreen: true,
+        filterType: this.filterType,
+        hideDone: this.hideDone,
+        viewArchived: this.viewArchived,
+      },
+    });
+    if (id) setFullscreenOverlayId(id);
+    cx.notify();
   }
 
   requestInteractiveNotify(cx, intervalMs = 16) {
@@ -1643,6 +1694,36 @@ export default class Canvas extends View {
     void currentCanvasRev();
 
     const t = theme();
+    if (!this.isFullscreen && Boolean(getFullscreenOverlayId())) {
+      return v_flex()
+        .id("canvas-root-paused")
+        .size_full()
+        .min_h(0)
+        .rounded(10)
+        .overflow_hidden()
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .items_center()
+        .justify_center()
+        .gap(8)
+        .child(div().text_size(12).text_color(t.muted).child("Canvas aberto em tela cheia"))
+        .child(
+          div()
+            .id("canvas-exit-fs-fallback")
+            .px(10)
+            .py(4)
+            .rounded(6)
+            .bg(t.raised)
+            .text_size(11.5)
+            .text_color(t.foreground)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.toggleFullscreen(cx))
+            .child("Restaurar no painel"),
+        );
+    }
+
     const space = spaces().find((s) => s.active);
     if (space && space.id !== this.spaceId && !checking()) {
       this.switchSpace(space, cx);
@@ -1746,14 +1827,23 @@ export default class Canvas extends View {
         .child(label);
 
     return v_flex()
-      .id("canvas-root")
+      .id(this.isFullscreen ? "canvas-root-fullscreen" : "canvas-root")
       .size_full()
       .min_h(0)
-      .rounded(10)
+      .when(!this.isFullscreen, (el) =>
+        el
+          .rounded(10)
+          .border_1()
+          .border_color(drag.active || Boolean(connectSrcCard) ? t.accent : t.border),
+      )
+      .when(this.isFullscreen, (el) =>
+        el
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("middle", (_e, cx) => cx.stop_propagation()),
+      )
       .overflow_hidden()
       .bg(t.background)
-      .border_1()
-      .border_color(drag.active || Boolean(connectSrcCard) ? t.accent : t.border)
       .text_color(t.foreground)
       .text_size(13)
       .track_focus(this.handle)
@@ -1773,6 +1863,9 @@ export default class Canvas extends View {
           this.selectedIds.clear();
           cx.stop_propagation();
           cx.notify();
+        } else if (e.key === "escape" && this.isFullscreen) {
+          cx.stop_propagation();
+          this.toggleFullscreen(cx);
         } else if (e.key === "a" && (e.modifiers?.control || e.modifiers?.platform) && visibleCards.length > 0) {
           this.selectedIds = new Set(visibleCards.map((c) => c.id));
           cx.stop_propagation();
@@ -2155,6 +2248,20 @@ export default class Canvas extends View {
             el.child(div().text_size(11).text_color(t.dim).child(String(openCount))),
           )
           .child(div().flex_1())
+          .child(
+            smallBtn(
+              "canvas-fullscreen",
+              svg(this.isFullscreen ? "mods/canvas/compress.svg" : "mods/canvas/expand.svg")
+                .size(13)
+                .text_color(this.isFullscreen ? t.accent : t.muted),
+              this.isFullscreen
+                ? "Sair da tela cheia (Esc)"
+                : "Expandir canvas em tela cheia",
+              (_e, cx) => {
+                this.toggleFullscreen(cx);
+              },
+            ).when(this.isFullscreen, (el) => el.bg(withAlpha(t.accent, "20"))),
+          )
           .child(
             smallBtn(
               "canvas-arrange",
