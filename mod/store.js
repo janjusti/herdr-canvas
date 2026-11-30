@@ -1,0 +1,1702 @@
+// Shared state, persistence, Markdown card sync, and right-drag bridge for Canvas.
+import * as fs from "fs/promises";
+import { appHome, home, spaces, panes, focused, run, exec, notify, setShared, shared, checking } from "herdr";
+
+export const DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");
+const STORE_SYM = Symbol.for("herdr.canvas.store.v1");
+
+export const CARD_WIDTH = 212;
+export const GRID_SNAP = 8;
+export const CARD_GAP_X = 28;
+export const CARD_GAP_Y = 28;
+export const FLOW_GAP_X = 68;
+export const FLOW_GAP_Y = 32;
+export const COMPONENT_GAP_Y = 56;
+export const MIN_ZOOM = 0.4;
+export const MAX_ZOOM = 1.6;
+export const DEFAULT_LOOP_MAX = 5;
+
+export function clampZoom(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 1;
+  return Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, n)) * 100) / 100;
+}
+
+export function snapGrid(value) {
+  return Math.round(value / GRID_SNAP) * GRID_SNAP;
+}
+
+export const CARD_TYPES = [
+  { key: "idea", label: "Idea", short: "IDEA", colorKey: "ansi2" },
+  { key: "feature", label: "Feature", short: "FEAT", colorKey: "ansi4" },
+  { key: "fix", label: "Fix", short: "FIX", colorKey: "ansi1" },
+  { key: "task", label: "Task", short: "TASK", colorKey: "ansi6" },
+  { key: "check", label: "Check", short: "CHECK", colorKey: "ansi5" },
+];
+
+export const CARD_STATUSES = [
+  { key: "todo", label: "Todo" },
+  { key: "doing", label: "Doing" },
+  { key: "done", label: "Done" },
+];
+
+export const CARD_PRIORITIES = [
+  { key: "low", label: "Low" },
+  { key: "med", label: "Med" },
+  { key: "high", label: "High" },
+];
+
+export function withAlpha(color, alphaHex) {
+  if (!color || typeof color !== "string") return `#888888${alphaHex}`;
+  const c = color.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(c)) return `${c}${alphaHex}`;
+  if (/^#[0-9a-fA-F]{8}$/.test(c)) return `${c.slice(0, 7)}${alphaHex}`;
+  if (/^#[0-9a-fA-F]{3}$/.test(c)) {
+    return `#${c[1]}${c[1]}${c[2]}${c[2]}${c[3]}${c[3]}${alphaHex}`;
+  }
+  return c;
+}
+
+export function typeMeta(key) {
+  return CARD_TYPES.find((item) => item.key === key) ?? CARD_TYPES[0];
+}
+
+export function statusMeta(key) {
+  return CARD_STATUSES.find((item) => item.key === key) ?? CARD_STATUSES[0];
+}
+
+export function nextStatus(key) {
+  if (key === "todo") return "doing";
+  if (key === "doing") return "done";
+  return "todo";
+}
+
+export function getDragState() {
+  return (globalThis[DRAG_SYM] ??= {
+    active: false,
+    pending: false,
+    kind: "card", // "card" | "skill"
+    button: "right", // "left" | "right"
+    cardId: null,
+    code: "",
+    title: "",
+    type: "idea",
+    spaceId: null,
+    startPos: null,
+    pos: null,
+    targetPane: null,
+    targetTerminal: null,
+    targetLabel: "",
+    paneBounds: new Map(),
+  });
+}
+
+export function clearDragState() {
+  const d = getDragState();
+  d.active = false;
+  d.pending = false;
+  d.kind = "card";
+  d.button = "right";
+  d.cardId = null;
+  d.code = "";
+  d.title = "";
+  d.spaceId = null;
+  d.startPos = null;
+  d.pos = null;
+  d.targetPane = null;
+  d.targetTerminal = null;
+  d.targetLabel = "";
+  d.paneBounds.clear();
+}
+
+function storeState() {
+  return (globalThis[STORE_SYM] ??= {
+    boards: new Map(),
+    loading: new Set(),
+    lastSelfWrite: new Map(),
+    lastSelfBoardWrite: new Map(),
+    waiters: new Set(),
+    actions: [],
+    rev: 0,
+  });
+}
+
+export function enqueuePanelAction(action) {
+  const st = storeState();
+  (st.actions ??= []).push(action);
+  wakeStoreListeners();
+}
+
+export function drainPanelActions() {
+  const st = storeState();
+  if (!st.actions?.length) return [];
+  return st.actions.splice(0, st.actions.length);
+}
+
+export function nextStoreChange() {
+  const st = storeState();
+  st.waiters ??= new Set();
+  return new Promise((resolve) => {
+    st.waiters.add(resolve);
+  });
+}
+
+export function wakeStoreListeners() {
+  const st = storeState();
+  if (!st.waiters?.size) return;
+  const list = [...st.waiters];
+  st.waiters.clear();
+  for (const resolve of list) resolve();
+}
+
+export function bumpCanvasRev() {
+  const st = storeState();
+  const cur = Number(shared("canvas.rev")) || 0;
+  st.rev = Math.max(st.rev || 0, cur) + 1;
+  wakeStoreListeners();
+  if (!checking()) {
+    setShared("canvas.rev", st.rev);
+  }
+}
+
+export function slugify(text, fallback = "space") {
+  const clean = String(text ?? "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return clean || fallback;
+}
+
+export function spaceKey(spaceId) {
+  return String(spaceId ?? "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export function boardsDir() {
+  return `${appHome()}/data/canvas/boards`;
+}
+
+export function cardsRootDir() {
+  return `${appHome()}/data/canvas/cards`;
+}
+
+export function boardFilePath(spaceId) {
+  return `${boardsDir()}/${spaceKey(spaceId)}.json`;
+}
+
+export function cardDirForBoard(board) {
+  return `${cardsRootDir()}/${board.spaceSlug}`;
+}
+
+export function cardMarkdownPath(board, card) {
+  return `${cardDirForBoard(board)}/${card.code}.md`;
+}
+
+export function canvasImagesScriptPath() {
+  return `${appHome()}/mods/canvas/canvas_images.py`;
+}
+
+export async function pasteImageFromClipboard(board, space, prefix, num) {
+  if (!board || checking()) return { ok: false, error: "Board indisponível." };
+  try {
+    const res = await exec(
+      "python3",
+      [
+        canvasImagesScriptPath(),
+        "paste",
+        "--app-home",
+        appHome(),
+        "--space-slug",
+        board.spaceSlug || "space",
+        "--space-folder",
+        space?.folder || "",
+        "--prefix",
+        prefix || "card",
+        "--num",
+        String(num || 1),
+      ],
+      { timeout: 8000 },
+    );
+    const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
+    return parsed.ok ? parsed : { ok: false, error: parsed.error || "Nenhuma imagem na área de transferência." };
+  } catch (err) {
+    return { ok: false, error: String(err?.message ?? err) };
+  }
+}
+
+export async function attachImageFiles(board, space, prefix, num, paths) {
+  if (!board || !paths?.length || checking()) return { ok: false, images: [], errors: [] };
+  try {
+    const res = await exec(
+      "python3",
+      [
+        canvasImagesScriptPath(),
+        "attach",
+        "--app-home",
+        appHome(),
+        "--space-slug",
+        board.spaceSlug || "space",
+        "--space-folder",
+        space?.folder || "",
+        "--prefix",
+        prefix || "card",
+        "--num",
+        String(num || 1),
+        ...paths,
+      ],
+      { timeout: 10000 },
+    );
+    const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
+    return {
+      ok: Boolean(parsed.ok),
+      images: Array.isArray(parsed.images) ? parsed.images : [],
+      errors: Array.isArray(parsed.errors) ? parsed.errors : [],
+    };
+  } catch (err) {
+    return { ok: false, images: [], errors: [String(err?.message ?? err)] };
+  }
+}
+
+export async function ensureImagePreview(board, img) {
+  if (!board || !img?.absPath || !img?.filename || checking()) return img?.previewPath ?? null;
+  try {
+    const res = await exec(
+      "python3",
+      [
+        canvasImagesScriptPath(),
+        "sync-preview",
+        "--app-home",
+        appHome(),
+        "--space-slug",
+        board.spaceSlug || "space",
+        "--src",
+        img.absPath,
+        "--filename",
+        img.filename,
+      ],
+      { timeout: 5000 },
+    );
+    const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
+    if (parsed.ok && parsed.previewPath) {
+      img.previewPath = parsed.previewPath;
+      return parsed.previewPath;
+    }
+  } catch {
+    // Best-effort preview mirror.
+  }
+  return img?.previewPath ?? null;
+}
+
+export async function removeImageFiles(images, keepPaths = null) {
+  if (!images?.length || checking()) return;
+  const root = appHome();
+  const toDelete = new Set();
+  for (const img of images) {
+    if (!img) continue;
+    if (img.absPath && !keepPaths?.has(img.absPath)) {
+      toDelete.add(img.absPath);
+    }
+    if (img.previewPath && !keepPaths?.has(img.previewPath)) {
+      const fullPreview = `${root}/${img.previewPath}`;
+      if (!keepPaths?.has(fullPreview)) toDelete.add(fullPreview);
+    }
+  }
+  for (const file of toDelete) {
+    await fs.unlink(file).catch(() => {});
+  }
+}
+
+export function displayPath(absPath) {
+  const h = home();
+  return absPath.startsWith(h + "/") ? "~" + absPath.slice(h.length) : absPath;
+}
+
+export function formatCardReference(board, card) {
+  const mdPath = displayPath(cardMarkdownPath(board, card));
+  const cleanTitle = String(card.title || "Untitled").replace(/\s+/g, " ").trim();
+  const safeTitle = cleanTitle.replace(/"/g, "'");
+  return `[card #${card.code} · ${card.type} · "${safeTitle}" · ${mdPath}] `;
+}
+
+export function formatSkillReference(space) {
+  const skillPath = "~/.agents/skills/herdr-canvas/SKILL.md";
+  if (space?.id) {
+    const safeName = String(space.name || space.id).replace(/"/g, "'");
+    return `[herdr-canvas-skill · space: "${safeName}" (${space.id}) · ${skillPath}] `;
+  }
+  return `[herdr-canvas-skill · ${skillPath}] `;
+}
+
+function yamlQuote(value) {
+  const s = String(value ?? "").replace(/\r?\n/g, " ").trim();
+  return JSON.stringify(s);
+}
+
+export function renderCardMarkdown(board, card, space) {
+  const deps = incomingCards(board, card.id).map((c) => c.code);
+  const blocks = outgoingCards(board, card.id).map((c) => c.code);
+  const images = Array.isArray(card.images) ? card.images : [];
+  const loops = computeCardLoops(board, card.id);
+  const lines = [
+    "---",
+    `id: ${card.code}`,
+    `type: ${card.type}`,
+    `status: ${card.status}`,
+    `priority: ${card.priority || "med"}`,
+    `space: ${space?.name || board.spaceName || board.spaceId}`,
+  ];
+  if (space?.folder) lines.push(`folder: ${space.folder}`);
+  if (card.archived) lines.push(`archived: true`);
+  if (deps.length) lines.push(`depends_on: [${deps.join(", ")}]`);
+  if (blocks.length) lines.push(`blocks: [${blocks.join(", ")}]`);
+  if (loops.length) {
+    lines.push("loops:");
+    for (const lp of loops) {
+      lines.push(`  - id: ${lp.id}`);
+      lines.push(`    role: ${lp.role}`);
+      lines.push(`    nodes: [${lp.nodes.join(", ")}]`);
+      lines.push(`    entry: ${lp.entry}`);
+      lines.push(`    gate: ${lp.gate}`);
+      if (lp.until) lines.push(`    until: ${yamlQuote(lp.until)}`);
+      lines.push(`    iteration: ${lp.iteration}`);
+      lines.push(`    max_iterations: ${lp.maxIterations}`);
+      if (lp.passed) lines.push(`    passed: true`);
+      if (lp.role === "entry") {
+        lines.push(`    reentry_from: ${lp.gate}`);
+        if (lp.next.length) lines.push(`    next: [${lp.next.join(", ")}]`);
+      } else if (lp.role === "step") {
+        if (lp.next.length) lines.push(`    next: [${lp.next.join(", ")}]`);
+      } else if (lp.role === "gate") {
+        lines.push(`    on_fail: ${lp.entry}`);
+        lines.push(`    on_pass: [${lp.onPass.join(", ")}]`);
+      }
+    }
+  }
+  if (images.length) {
+    lines.push(`images: [${images.map((im) => im.relPath || im.absPath).join(", ")}]`);
+  }
+  lines.push(`updated: ${card.updatedAt || new Date().toISOString()}`);
+  lines.push("---", "", `# ${card.title || "Untitled"}`, "");
+  if (card.body?.trim()) {
+    lines.push(card.body.trimEnd(), "");
+  }
+  if (images.length) {
+    lines.push("<!-- canvas-images -->");
+    for (const im of images) {
+      const target = im.absPath || im.relPath;
+      const titleSuffix = im.relPath && im.relPath !== target ? ` "${im.relPath}"` : "";
+      lines.push(`[imagem ${im.num}]: ${target}${titleSuffix}`);
+    }
+    lines.push("");
+  }
+  const loopsWithHistory = loops.filter((lp) => lp.history.length > 0);
+  if (loopsWithHistory.length) {
+    lines.push("<!-- canvas-loop-log -->");
+    for (const lp of loopsWithHistory) {
+      lines.push(`## Histórico do loop (${lp.id})`);
+      for (const h of lp.history) {
+        const stamp = String(h.at || "").replace("T", " ").slice(0, 16);
+        const reason = h.reason ? `: ${h.reason}` : "";
+        lines.push(`- Iteração ${h.iteration} → ${h.nextIteration}${stamp ? ` (${stamp})` : ""}${reason}`);
+      }
+      lines.push("");
+    }
+  }
+  return lines.join("\n");
+}
+
+export function parseCardMarkdown(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text ?? "");
+  if (!match) return null;
+  const meta = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    if (/^\s/.test(line)) continue;
+    const sep = line.indexOf(":");
+    if (sep <= 0) continue;
+    meta[line.slice(0, sep).trim()] = line.slice(sep + 1).trim();
+  }
+  let rest = match[2].replace(/^\r?\n+/, "");
+  let title = null;
+  const heading = /^#\s+([^\r\n]+)(?:\r?\n([\s\S]*))?$/.exec(rest);
+  if (heading) {
+    title = heading[1].trim();
+    rest = (heading[2] ?? "").replace(/^\r?\n+/, "");
+  }
+  rest = rest.replace(/\r?\n?<!-- canvas-(?:images|loop-log) -->[\s\S]*$/, "");
+  return {
+    code: meta.id || null,
+    type: CARD_TYPES.some((t) => t.key === meta.type) ? meta.type : null,
+    status: CARD_STATUSES.some((s) => s.key === meta.status) ? meta.status : null,
+    priority: CARD_PRIORITIES.some((p) => p.key === meta.priority) ? meta.priority : null,
+    archived: meta.archived === "true" ? true : meta.archived === "false" ? false : null,
+    title,
+    body: rest.trimEnd(),
+  };
+}
+
+export function checklistProgress(body) {
+  if (!body) return null;
+  const matches = body.match(/^\s*[-*]\s+\[([ xX])\]/gm);
+  if (!matches?.length) return null;
+  const done = matches.filter((m) => /\[[xX]\]/.test(m)).length;
+  return { done, total: matches.length };
+}
+
+function defaultBoard(space) {
+  const id = space?.id ?? "default";
+  const name = space?.name ?? "Space";
+  const baseSlug = slugify(name, "space");
+  const suffix = spaceKey(id).slice(-4);
+  return {
+    version: 1,
+    spaceId: id,
+    spaceName: name,
+    spaceSlug: `${baseSlug}-${suffix}`,
+    nextNum: 1,
+    pan: { x: 0, y: 0 },
+    zoom: 1,
+    autoFlow: false,
+    cards: [],
+    edges: [],
+  };
+}
+
+export function boardEdges(board) {
+  if (!board) return [];
+  if (!Array.isArray(board.edges)) board.edges = [];
+  return board.edges;
+}
+
+export function isLoopEdge(edge) {
+  return edge?.kind === "loop";
+}
+
+export function depEdges(board) {
+  return boardEdges(board).filter((e) => !isLoopEdge(e));
+}
+
+export function loopEdges(board) {
+  return boardEdges(board).filter((e) => isLoopEdge(e));
+}
+
+export function nextLoopCode(board) {
+  const used = new Set(loopEdges(board).map((e) => String(e.loopId || "").toUpperCase()));
+  let n = 1;
+  while (used.has(`L-${String(n).padStart(2, "0")}`)) n += 1;
+  return `L-${String(n).padStart(2, "0")}`;
+}
+
+export function hasDepPath(board, startId, targetId) {
+  if (!board || !startId || !targetId) return false;
+  if (startId === targetId) return true;
+  const adj = new Map();
+  for (const e of depEdges(board)) {
+    if (!adj.has(e.from)) adj.set(e.from, []);
+    adj.get(e.from).push(e.to);
+  }
+  const seen = new Set([startId]);
+  const q = [startId];
+  while (q.length) {
+    const cur = q.shift();
+    for (const nxt of adj.get(cur) ?? []) {
+      if (nxt === targetId) return true;
+      if (!seen.has(nxt)) {
+        seen.add(nxt);
+        q.push(nxt);
+      }
+    }
+  }
+  return false;
+}
+
+export function computeLoopNodes(board, edge) {
+  if (!board || !edge) return [];
+  const byId = new Map(board.cards.map((c) => [c.id, c]));
+  const entryId = edge.to;
+  const gateId = edge.from;
+  if (!byId.has(entryId) || !byId.has(gateId)) return [];
+
+  const fwdAdj = new Map();
+  const revAdj = new Map();
+  for (const e of depEdges(board)) {
+    if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) continue;
+    if (!fwdAdj.has(e.from)) fwdAdj.set(e.from, []);
+    fwdAdj.get(e.from).push(e.to);
+    if (!revAdj.has(e.to)) revAdj.set(e.to, []);
+    revAdj.get(e.to).push(e.from);
+  }
+
+  const walk = (start, adj) => {
+    const seen = new Set([start]);
+    const q = [start];
+    while (q.length) {
+      const u = q.shift();
+      for (const v of adj.get(u) ?? []) {
+        if (!seen.has(v)) {
+          seen.add(v);
+          q.push(v);
+        }
+      }
+    }
+    return seen;
+  };
+
+  const fwd = walk(entryId, fwdAdj);
+  const bwd = walk(gateId, revAdj);
+  const inCycle = new Set([entryId, gateId]);
+  for (const id of fwd) {
+    if (bwd.has(id)) inCycle.add(id);
+  }
+
+  // Order cycle nodes topologically from entry -> steps -> gate.
+  const dist = new Map([[entryId, 0]]);
+  const q = [entryId];
+  while (q.length) {
+    const u = q.shift();
+    const du = dist.get(u) ?? 0;
+    for (const v of fwdAdj.get(u) ?? []) {
+      if (!inCycle.has(v)) continue;
+      if ((dist.get(v) ?? -1) < du + 1) {
+        dist.set(v, du + 1);
+        q.push(v);
+      }
+    }
+  }
+  const orderedIds = [...inCycle].sort((a, b) => {
+    if (a === entryId) return -1;
+    if (b === entryId) return 1;
+    if (a === gateId) return 1;
+    if (b === gateId) return -1;
+    const da = dist.get(a) ?? 1;
+    const db = dist.get(b) ?? 1;
+    if (da !== db) return da - db;
+    return (byId.get(a)?.code ?? "").localeCompare(byId.get(b)?.code ?? "");
+  });
+  return orderedIds.map((id) => byId.get(id)).filter(Boolean);
+}
+
+export function computeCardLoops(board, cardId) {
+  if (!board || !cardId) return [];
+  const byId = new Map(board.cards.map((c) => [c.id, c]));
+  const deps = depEdges(board);
+  const result = [];
+  for (const edge of loopEdges(board)) {
+    const cycleCards = computeLoopNodes(board, edge);
+    const cycleIds = new Set(cycleCards.map((c) => c.id));
+    if (!cycleIds.has(cardId)) continue;
+    const entryCard = byId.get(edge.to);
+    const gateCard = byId.get(edge.from);
+    if (!entryCard || !gateCard) continue;
+    const role = cardId === entryCard.id ? "entry" : cardId === gateCard.id ? "gate" : "step";
+    const next = deps
+      .filter((e) => e.from === cardId && cycleIds.has(e.to))
+      .map((e) => byId.get(e.to)?.code)
+      .filter(Boolean);
+    const onPass = deps
+      .filter((e) => e.from === gateCard.id && !cycleIds.has(e.to))
+      .map((e) => byId.get(e.to)?.code)
+      .filter(Boolean);
+    result.push({
+      id: edge.loopId || "L-01",
+      edgeId: edge.id,
+      role,
+      nodes: cycleCards.map((c) => c.code),
+      entry: entryCard.code,
+      gate: gateCard.code,
+      until: String(edge.until || "").trim(),
+      iteration: Math.max(1, Number(edge.iteration) || 1),
+      maxIterations: Math.max(1, Number(edge.maxIterations) || DEFAULT_LOOP_MAX),
+      passed: Boolean(edge.passed || gateCard.status === "done"),
+      next,
+      onPass,
+      history: Array.isArray(edge.history) ? edge.history : [],
+    });
+  }
+  return result;
+}
+
+export function incomingCards(board, cardId) {
+  if (!board) return [];
+  const byId = new Map(board.cards.map((c) => [c.id, c]));
+  return depEdges(board)
+    .filter((e) => e.to === cardId)
+    .map((e) => byId.get(e.from))
+    .filter(Boolean);
+}
+
+export function outgoingCards(board, cardId) {
+  if (!board) return [];
+  const byId = new Map(board.cards.map((c) => [c.id, c]));
+  return depEdges(board)
+    .filter((e) => e.from === cardId)
+    .map((e) => byId.get(e.to))
+    .filter(Boolean);
+}
+
+export function blockingCards(board, cardId) {
+  return incomingCards(board, cardId).filter((c) => !c.archived && c.status !== "done");
+}
+
+export function getCachedBoard(space) {
+  if (!space?.id) return null;
+  const st = storeState();
+  let board = st.boards.get(space.id);
+  if (!board) {
+    board = defaultBoard(space);
+    st.boards.set(space.id, board);
+  }
+  return board;
+}
+
+export function getBoardById(spaceId) {
+  const space = spaces().find((s) => s.id === spaceId);
+  const st = storeState();
+  if (st.boards.has(spaceId)) return st.boards.get(spaceId);
+  if (space) return getCachedBoard(space);
+  return null;
+}
+
+export async function loadBoard(space) {
+  if (!space?.id) return null;
+  const st = storeState();
+  if (checking()) return getCachedBoard(space);
+  const file = boardFilePath(space.id);
+  try {
+    const raw = await fs.readFile(file, "utf8");
+    const parsed = JSON.parse(raw);
+    const board = {
+      ...defaultBoard(space),
+      ...parsed,
+      spaceId: space.id,
+      spaceName: space.name || parsed.spaceName || "Space",
+      pan: {
+        x: Number(parsed?.pan?.x) || 0,
+        y: Number(parsed?.pan?.y) || 0,
+      },
+      zoom: clampZoom(parsed?.zoom ?? 1),
+      autoFlow: Boolean(parsed?.autoFlow),
+      cards: Array.isArray(parsed?.cards) ? parsed.cards : [],
+      edges: Array.isArray(parsed?.edges) ? parsed.edges : [],
+    };
+    st.boards.set(space.id, board);
+    return board;
+  } catch {
+    const board = getCachedBoard(space);
+    return board;
+  }
+}
+
+export async function saveBoard(board, space) {
+  if (!board || checking()) return;
+  const st = storeState();
+  board.spaceName = space?.name || board.spaceName;
+  st.boards.set(board.spaceId, board);
+  await fs.mkdir(boardsDir(), { recursive: true });
+  const file = boardFilePath(board.spaceId);
+  (st.lastSelfBoardWrite ??= new Map()).set(file, Date.now());
+  await fs.writeFile(file, JSON.stringify(board, null, 2), "utf8");
+  bumpCanvasRev();
+}
+
+export async function reloadBoardIfExternalChange(space, changedPaths) {
+  if (!space?.id || checking()) return false;
+  const st = storeState();
+  const target = boardFilePath(space.id);
+  const root = boardsDir();
+  const relevant = (changedPaths ?? []).some((p) => p === target || p === root);
+  if (!relevant) return false;
+  const selfAt = st.lastSelfBoardWrite?.get(target) ?? 0;
+  if (Date.now() - selfAt < 500) return false;
+  await loadBoard(space);
+  return true;
+}
+
+export async function syncCardMarkdown(board, card, space) {
+  if (!board || !card || checking()) return null;
+  const st = storeState();
+  const dir = cardDirForBoard(board);
+  const file = cardMarkdownPath(board, card);
+  await fs.mkdir(dir, { recursive: true });
+  st.lastSelfWrite.set(file, Date.now());
+  const md = renderCardMarkdown(board, card, space);
+  await fs.writeFile(file, md, "utf8");
+  return file;
+}
+
+export async function removeCardMarkdown(board, card) {
+  if (!board || !card || checking()) return;
+  const file = cardMarkdownPath(board, card);
+  try {
+    await fs.unlink(file);
+  } catch {
+    // Ignore if already absent.
+  }
+}
+
+export async function syncExternalMarkdownChanges(board, space, changedPaths) {
+  if (!board || !space?.id || checking()) return false;
+  const st = storeState();
+  const now = Date.now();
+  const relevant = (changedPaths ?? []).filter((p) => {
+    if (!p.endsWith(".md")) return false;
+    const selfAt = st.lastSelfWrite.get(p) ?? 0;
+    return now - selfAt >= 600 && /\/(C-\d+)\.md$/.test(p);
+  });
+  if (!relevant.length) return false;
+
+  // Reload latest board JSON from disk first so CLI writes (edges/loops/positions) are never overwritten.
+  const latest = (await loadBoard(space)) ?? board;
+  let updated = false;
+  for (const path of relevant) {
+    const match = /\/(C-\d+)\.md$/.exec(path);
+    if (!match) continue;
+    const code = match[1];
+    const card = latest.cards.find((c) => c.code === code);
+    if (!card) continue;
+    try {
+      const text = await fs.readFile(path, "utf8");
+      const parsed = parseCardMarkdown(text);
+      if (!parsed) continue;
+      let changed = false;
+      if (parsed.type && parsed.type !== card.type) { card.type = parsed.type; changed = true; }
+      if (parsed.status && parsed.status !== card.status) { card.status = parsed.status; changed = true; }
+      if (parsed.priority && parsed.priority !== card.priority) { card.priority = parsed.priority; changed = true; }
+      if (typeof parsed.archived === "boolean" && parsed.archived !== Boolean(card.archived)) {
+        card.archived = parsed.archived;
+        card.archivedAt = parsed.archived ? new Date().toISOString() : null;
+        changed = true;
+      }
+      if (parsed.title && parsed.title !== card.title) { card.title = parsed.title; changed = true; }
+      if (typeof parsed.body === "string" && parsed.body !== (card.body ?? "")) { card.body = parsed.body; changed = true; }
+      if (changed) {
+        card.updatedAt = new Date().toISOString();
+        updated = true;
+      }
+    } catch {
+      // Ignore transient read errors during external writes.
+    }
+  }
+  if (updated) {
+    await saveBoard(latest, space);
+  }
+  return updated;
+}
+
+export function nextCardCode(board) {
+  const num = Math.max(1, Number(board.nextNum) || 1);
+  board.nextNum = num + 1;
+  return `C-${String(num).padStart(2, "0")}`;
+}
+
+export function maxZ(board) {
+  let z = 0;
+  for (const c of board.cards) {
+    if ((c.z ?? 0) > z) z = c.z;
+  }
+  return z;
+}
+
+function rectOverlaps(ax, ay, aw, ah, bx, by, bw, bh, pad = 24) {
+  return !(ax + aw + pad <= bx || bx + bw + pad <= ax || ay + ah + pad <= by || by + bh + pad <= ay);
+}
+
+export function findFreeSpot(board, viewportWidth = 360, newHeight = 168) {
+  const cz = clampZoom(board?.zoom ?? 1);
+  const worldViewportW = Math.max(CARD_WIDTH + 40, viewportWidth / cz);
+  const stepX = CARD_WIDTH + CARD_GAP_X;
+  const cols = Math.max(1, Math.floor((worldViewportW - 24) / stepX));
+  const ox = snapGrid((-board.pan.x / cz) + 16);
+  const oy = snapGrid((-board.pan.y / cz) + 16);
+  const collides = (x, y) =>
+    board.cards
+      .filter((c) => !c.archived)
+      .some((c) =>
+        rectOverlaps(x, y, CARD_WIDTH, newHeight, c.x, c.y, CARD_WIDTH, estimateCardHeight(c), 24),
+      );
+  for (let row = 0; row < 50; row++) {
+    for (let col = 0; col < cols; col++) {
+      const x = snapGrid(ox + col * stepX);
+      const y = snapGrid(oy + row * 180);
+      if (!collides(x, y)) return { x, y };
+    }
+  }
+  return { x: ox + 24, y: oy + 24 };
+}
+
+export async function createCard(space, fields, viewportWidth = 360) {
+  const board = getCachedBoard(space);
+  if (!board) return null;
+  const estHeight = estimateCardHeight({ title: fields.title, body: fields.body });
+  const spot =
+    typeof fields.x === "number" && typeof fields.y === "number"
+      ? {
+          x: snapGrid(fields.x),
+          y: snapGrid(fields.y),
+        }
+      : findFreeSpot(board, viewportWidth, estHeight);
+  const now = new Date().toISOString();
+  const card = {
+    id: `card_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    code: nextCardCode(board),
+    type: CARD_TYPES.some((t) => t.key === fields.type) ? fields.type : "idea",
+    status: CARD_STATUSES.some((s) => s.key === fields.status) ? fields.status : "todo",
+    priority: CARD_PRIORITIES.some((p) => p.key === fields.priority) ? fields.priority : "med",
+    title: String(fields.title ?? "").trim() || "Novo card",
+    body: String(fields.body ?? "").trimEnd(),
+    images: Array.isArray(fields.images) ? fields.images : [],
+    archived: Boolean(fields.archived),
+    x: spot.x,
+    y: spot.y,
+    z: maxZ(board) + 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  board.cards.push(card);
+  wakeStoreListeners();
+  await Promise.all([saveBoard(board, space), syncCardMarkdown(board, card, space)]);
+  return card;
+}
+
+export async function updateCard(space, cardId, patch) {
+  const board = getCachedBoard(space);
+  const card = board?.cards.find((c) => c.id === cardId);
+  if (!board || !card) return null;
+  Object.assign(card, patch, { updatedAt: new Date().toISOString() });
+  wakeStoreListeners();
+  await Promise.all([saveBoard(board, space), syncCardMarkdown(board, card, space)]);
+  return card;
+}
+
+export async function deleteCard(space, cardId) {
+  return (await deleteCards(space, [cardId])) > 0;
+}
+
+export async function deleteCards(space, cardIds) {
+  const board = getCachedBoard(space);
+  const idSet = new Set((cardIds ?? []).filter(Boolean));
+  if (!board || !idSet.size) return 0;
+  const removed = [];
+  const kept = [];
+  for (const c of board.cards) {
+    if (idSet.has(c.id)) removed.push(c);
+    else kept.push(c);
+  }
+  if (!removed.length) return 0;
+  board.cards = kept;
+  const edges = boardEdges(board);
+  const touchedIds = new Set();
+  board.edges = edges.filter((e) => {
+    const hitFrom = idSet.has(e.from);
+    const hitTo = idSet.has(e.to);
+    if (hitFrom || hitTo) {
+      if (!hitFrom) touchedIds.add(e.from);
+      if (!hitTo) touchedIds.add(e.to);
+      return false;
+    }
+    return true;
+  });
+  wakeStoreListeners();
+  const touchedCards = board.cards.filter((c) => touchedIds.has(c.id));
+  const keepPaths = new Set();
+  for (const c of board.cards) {
+    for (const im of c.images ?? []) {
+      if (im?.absPath) keepPaths.add(im.absPath);
+      if (im?.previewPath) keepPaths.add(im.previewPath);
+    }
+  }
+  const removedImages = removed.flatMap((c) => c.images ?? []);
+  await Promise.all([
+    saveBoard(board, space),
+    removeImageFiles(removedImages, keepPaths),
+    ...removed.map((c) => removeCardMarkdown(board, c)),
+    ...touchedCards.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return removed.length;
+}
+
+export async function archiveCards(space, cardIds, archived = true) {
+  const board = getCachedBoard(space);
+  const idSet = new Set((cardIds ?? []).filter(Boolean));
+  if (!board || !idSet.size) return 0;
+  const now = new Date().toISOString();
+  const changed = [];
+  for (const c of board.cards) {
+    if (!idSet.has(c.id)) continue;
+    if (Boolean(c.archived) === Boolean(archived)) continue;
+    c.archived = Boolean(archived);
+    c.archivedAt = c.archived ? now : null;
+    c.updatedAt = now;
+    changed.push(c);
+  }
+  if (!changed.length) return 0;
+  wakeStoreListeners();
+  await Promise.all([
+    saveBoard(board, space),
+    ...changed.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return changed.length;
+}
+
+export async function connectCards(space, fromId, toId, options = {}) {
+  const board = getCachedBoard(space);
+  if (!board || !fromId || !toId || fromId === toId) return null;
+  const fromCard = board.cards.find((c) => c.id === fromId);
+  const toCard = board.cards.find((c) => c.id === toId);
+  if (!fromCard || !toCard) return null;
+  const edges = boardEdges(board);
+  const existing = edges.find((e) => e.from === fromId && e.to === toId);
+  if (existing) return existing;
+
+  const isLoop = options.kind === "loop" || (options.kind !== "dep" && hasDepPath(board, toId, fromId));
+  const edge = isLoop
+    ? {
+        id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        from: fromId,
+        to: toId,
+        kind: "loop",
+        loopId: options.loopId || nextLoopCode(board),
+        until: String(options.until ?? "").trim(),
+        iteration: Math.max(1, Number(options.iteration) || 1),
+        maxIterations: Math.max(1, Number(options.maxIterations) || DEFAULT_LOOP_MAX),
+        passed: false,
+        history: [],
+      }
+    : {
+        id: `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        from: fromId,
+        to: toId,
+      };
+  edges.push(edge);
+  wakeStoreListeners();
+  const touched = isLoop ? computeLoopNodes(board, edge) : [fromCard, toCard];
+  await Promise.all([
+    saveBoard(board, space),
+    ...touched.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return edge;
+}
+
+export async function updateLoopEdge(space, edgeId, patch) {
+  const board = getCachedBoard(space);
+  const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
+  if (!board || !edge || !isLoopEdge(edge)) return null;
+  if (patch.until !== undefined) edge.until = String(patch.until ?? "").trim();
+  if (patch.maxIterations !== undefined) {
+    edge.maxIterations = Math.max(1, Number(patch.maxIterations) || DEFAULT_LOOP_MAX);
+  }
+  if (patch.iteration !== undefined) {
+    edge.iteration = Math.max(1, Number(patch.iteration) || 1);
+  }
+  if (patch.passed !== undefined) {
+    edge.passed = Boolean(patch.passed);
+  }
+  wakeStoreListeners();
+  const touched = computeLoopNodes(board, edge);
+  await Promise.all([
+    saveBoard(board, space),
+    ...touched.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return edge;
+}
+
+export async function retryLoop(space, edgeId, reason = "") {
+  const board = getCachedBoard(space);
+  const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
+  if (!board || !edge || !isLoopEdge(edge)) return null;
+  const prevIter = Math.max(1, Number(edge.iteration) || 1);
+  const maxIterations = Math.max(1, Number(edge.maxIterations) || DEFAULT_LOOP_MAX);
+  const nextIter = prevIter + 1;
+  const now = new Date().toISOString();
+  edge.iteration = nextIter;
+  edge.passed = false;
+  if (!Array.isArray(edge.history)) edge.history = [];
+  edge.history.push({
+    iteration: prevIter,
+    nextIteration: nextIter,
+    at: now,
+    reason: String(reason ?? "").trim(),
+  });
+  const cycleCards = computeLoopNodes(board, edge);
+  for (const c of cycleCards) {
+    c.status = "todo";
+    c.updatedAt = now;
+  }
+  wakeStoreListeners();
+  await Promise.all([
+    saveBoard(board, space),
+    ...cycleCards.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return {
+    iteration: nextIter,
+    maxIterations,
+    reachedLimit: nextIter >= maxIterations,
+    reopened: cycleCards.map((c) => c.code),
+  };
+}
+
+export async function passLoop(space, edgeId) {
+  const board = getCachedBoard(space);
+  const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
+  if (!board || !edge || !isLoopEdge(edge)) return null;
+  const now = new Date().toISOString();
+  edge.passed = true;
+  const gateCard = board.cards.find((c) => c.id === edge.from);
+  if (gateCard) {
+    gateCard.status = "done";
+    gateCard.updatedAt = now;
+  }
+  const cycleCards = computeLoopNodes(board, edge);
+  wakeStoreListeners();
+  await Promise.all([
+    saveBoard(board, space),
+    ...cycleCards.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return edge;
+}
+
+export async function disconnectEdge(space, edgeId) {
+  const board = getCachedBoard(space);
+  if (!board) return false;
+  const edges = boardEdges(board);
+  const idx = edges.findIndex((e) => e.id === edgeId);
+  if (idx < 0) return false;
+  const removed = edges[idx];
+  const touched = isLoopEdge(removed)
+    ? computeLoopNodes(board, removed)
+    : [
+        board.cards.find((c) => c.id === removed.from),
+        board.cards.find((c) => c.id === removed.to),
+      ].filter(Boolean);
+  edges.splice(idx, 1);
+  wakeStoreListeners();
+  await Promise.all([
+    saveBoard(board, space),
+    ...touched.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return true;
+}
+
+export async function clearCardEdges(space, cardId) {
+  const board = getCachedBoard(space);
+  if (!board) return 0;
+  const edges = boardEdges(board);
+  const touchedIds = new Set([cardId]);
+  const kept = [];
+  let removedCount = 0;
+  for (const e of edges) {
+    if (e.from === cardId || e.to === cardId) {
+      touchedIds.add(e.from);
+      touchedIds.add(e.to);
+      removedCount += 1;
+    } else {
+      kept.push(e);
+    }
+  }
+  if (!removedCount) return 0;
+  board.edges = kept;
+  wakeStoreListeners();
+  const touchedCards = board.cards.filter((c) => touchedIds.has(c.id));
+  await Promise.all([
+    saveBoard(board, space),
+    ...touchedCards.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+  return removedCount;
+}
+
+export async function duplicateCard(space, cardId) {
+  const board = getCachedBoard(space);
+  const orig = board?.cards.find((c) => c.id === cardId);
+  if (!board || !orig) return null;
+  return createCard(space, {
+    type: orig.type,
+    status: "todo",
+    priority: orig.priority,
+    title: `${orig.title} (cópia)`,
+    body: orig.body,
+    x: orig.x + 24,
+    y: orig.y + 24,
+  });
+}
+
+function wrapLineCount(text, maxChars) {
+  let lines = 0;
+  for (const rawLine of text.split("\n")) {
+    const words = rawLine.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      lines += 1;
+      continue;
+    }
+    let cur = 0;
+    let count = 1;
+    for (const w of words) {
+      if (cur === 0) {
+        if (w.length > maxChars) {
+          count += Math.ceil(w.length / maxChars) - 1;
+          cur = w.length % maxChars || maxChars;
+        } else {
+          cur = w.length;
+        }
+      } else if (cur + 1 + w.length <= maxChars) {
+        cur += 1 + w.length;
+      } else {
+        count += 1;
+        if (w.length > maxChars) {
+          count += Math.ceil(w.length / maxChars) - 1;
+          cur = w.length % maxChars || maxChars;
+        } else {
+          cur = w.length;
+        }
+      }
+    }
+    lines += count;
+  }
+  return lines;
+}
+
+export function estimateCardHeight(card) {
+  const title = (card?.title ?? "").trim();
+  const bodyText = (card?.body ?? "").trim();
+  const previewRaw = bodyText.replace(/^\s*[-*]\s+\[[ xX]\]\s*/gm, "• ").trim();
+  const preview = previewRaw.length > 125 ? previewRaw.slice(0, 125) + "…" : previewRaw;
+  const titleLines = Math.min(6, Math.max(1, wrapLineCount(title || "Card", 19)));
+  const bodyLines = preview ? Math.min(10, wrapLineCount(preview, 22)) : 0;
+  return 92 + titleLines * 20 + (bodyLines ? bodyLines * 18 + 8 : 0);
+}
+
+function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
+  const idSet = new Set(compCards.map((c) => c.id));
+  const outAdj = new Map(compCards.map((c) => [c.id, []]));
+  const inAdj = new Map(compCards.map((c) => [c.id, []]));
+  for (const e of compEdges) {
+    if (!idSet.has(e.from) || !idSet.has(e.to) || e.from === e.to) continue;
+    if (!outAdj.get(e.from).includes(e.to)) outAdj.get(e.from).push(e.to);
+    if (!inAdj.get(e.to).includes(e.from)) inAdj.get(e.to).push(e.from);
+  }
+
+  // 1. Topological longest-path layering with graceful cycle breaking.
+  const indeg = new Map(compCards.map((c) => [c.id, inAdj.get(c.id).length]));
+  const layer = new Map();
+  const visited = new Set();
+  const cmpRoot = (a, b) =>
+    (outAdj.get(b.id).length - outAdj.get(a.id).length) || a.code.localeCompare(b.code);
+
+  const queue = [];
+  for (const c of [...compCards].sort(cmpRoot)) {
+    if (indeg.get(c.id) === 0) {
+      layer.set(c.id, 0);
+      queue.push(c.id);
+    }
+  }
+
+  while (visited.size < compCards.length) {
+    if (!queue.length) {
+      const rem = compCards
+        .filter((c) => !visited.has(c.id))
+        .sort((a, b) => (indeg.get(a.id) - indeg.get(b.id)) || cmpRoot(a, b));
+      const pick = rem[0];
+      const knownParentLayers = inAdj
+        .get(pick.id)
+        .filter((pid) => layer.has(pid))
+        .map((pid) => layer.get(pid));
+      layer.set(pick.id, knownParentLayers.length ? Math.max(...knownParentLayers) + 1 : 0);
+      queue.push(pick.id);
+    }
+    while (queue.length) {
+      const u = queue.shift();
+      if (visited.has(u)) continue;
+      visited.add(u);
+      const lu = layer.get(u) ?? 0;
+      for (const v of outAdj.get(u)) {
+        if (visited.has(v)) continue;
+        layer.set(v, Math.max(layer.get(v) ?? 0, lu + 1));
+        const nextDeg = Math.max(0, (indeg.get(v) ?? 1) - 1);
+        indeg.set(v, nextDeg);
+        if (nextDeg === 0) queue.push(v);
+      }
+    }
+  }
+
+  // Pull pure source nodes right so feeders sit right beside their earliest downstream target.
+  for (const c of compCards) {
+    if (inAdj.get(c.id).length === 0 && outAdj.get(c.id).length > 0) {
+      const minChildLayer = Math.min(...outAdj.get(c.id).map((vid) => layer.get(vid) ?? 0));
+      if (minChildLayer > 1) {
+        layer.set(c.id, minChildLayer - 1);
+      }
+    }
+  }
+
+  const minLayer = Math.min(...compCards.map((c) => layer.get(c.id) ?? 0));
+  let maxLayer = 0;
+  for (const c of compCards) {
+    const l = (layer.get(c.id) ?? 0) - minLayer;
+    layer.set(c.id, l);
+    if (l > maxLayer) maxLayer = l;
+  }
+
+  // 2. Expand long edges (span > 1 layer) with virtual corridor nodes so cards never cover passing arrows.
+  const CORRIDOR_HEIGHT = 44;
+  const nodesById = new Map();
+  const vOut = new Map();
+  const vIn = new Map();
+  for (const c of compCards) {
+    nodesById.set(c.id, { id: c.id, code: c.code, card: c, isDummy: false, h: heightOf(c) });
+    vOut.set(c.id, []);
+    vIn.set(c.id, []);
+  }
+  const addVEdge = (u, v) => {
+    if (!vOut.get(u).includes(v)) vOut.get(u).push(v);
+    if (!vIn.get(v).includes(u)) vIn.get(v).push(u);
+  };
+
+  let dummySeq = 0;
+  for (const c of compCards) {
+    const lu = layer.get(c.id);
+    for (const vid of outAdj.get(c.id)) {
+      const lv = layer.get(vid);
+      if (lv - lu <= 1) {
+        addVEdge(c.id, vid);
+      } else {
+        let prev = c.id;
+        for (let ml = lu + 1; ml < lv; ml++) {
+          const did = `__dummy_${++dummySeq}`;
+          nodesById.set(did, { id: did, code: `${c.code}~${ml}`, card: null, isDummy: true, h: CORRIDOR_HEIGHT });
+          layer.set(did, ml);
+          vOut.set(did, []);
+          vIn.set(did, []);
+          addVEdge(prev, did);
+          prev = did;
+        }
+        addVEdge(prev, vid);
+      }
+    }
+  }
+
+  // 3. Group into layers and minimize crossings via Sugiyama barycenter sweeps.
+  const layers = Array.from({ length: maxLayer + 1 }, () => []);
+  for (const node of nodesById.values()) {
+    layers[layer.get(node.id)].push(node);
+  }
+  layers[0].sort((a, b) =>
+    (vOut.get(b.id).length - vOut.get(a.id).length) || a.code.localeCompare(b.code),
+  );
+  for (let l = 1; l <= maxLayer; l++) {
+    layers[l].sort((a, b) => a.code.localeCompare(b.code));
+  }
+
+  const orderMap = () => {
+    const m = new Map();
+    for (let l = 0; l <= maxLayer; l++) {
+      layers[l].forEach((n, idx) => m.set(n.id, idx));
+    }
+    return m;
+  };
+
+  for (let pass = 0; pass < 4; pass++) {
+    for (let l = 1; l <= maxLayer; l++) {
+      const pos = orderMap();
+      const score = new Map();
+      layers[l].forEach((n) => {
+        const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l);
+        if (preds.length) {
+          score.set(n.id, preds.reduce((sum, pid) => sum + (pos.get(pid) ?? 0), 0) / preds.length);
+        } else {
+          // Pure feeder pulled into an inner layer: tuck onto the outer top lane so it never splits corridors.
+          score.set(n.id, -1);
+        }
+      });
+      layers[l].sort((a, b) => (score.get(a.id) - score.get(b.id)) || a.code.localeCompare(b.code));
+    }
+    for (let l = maxLayer - 1; l >= 0; l--) {
+      const pos = orderMap();
+      const score = new Map();
+      layers[l].forEach((n, idx) => {
+        const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l);
+        const succs = vOut.get(n.id).filter((vid) => (layer.get(vid) ?? 0) > l);
+        if (l > 0 && preds.length === 0) {
+          // Keep pulled-right feeders on outer edge (top if target is in upper half, else bottom).
+          const targetIdx = succs.length
+            ? succs.reduce((sum, vid) => sum + (pos.get(vid) ?? 0), 0) / succs.length
+            : 0;
+          const mid = (layers[l + 1].length - 1) / 2;
+          score.set(n.id, targetIdx <= mid ? -1 : layers[l].length + 1);
+        } else if (succs.length) {
+          score.set(n.id, succs.reduce((sum, vid) => sum + (pos.get(vid) ?? 0), 0) / succs.length);
+        } else {
+          score.set(n.id, idx);
+        }
+      });
+      layers[l].sort((a, b) => (score.get(a.id) - score.get(b.id)) || a.code.localeCompare(b.code));
+    }
+  }
+
+  // 4. Assign Y positions aligned to parent/child barycenters with corridor reservation & zero overlap.
+  const posY = new Map();
+  const centerOf = (id) => (posY.get(id) ?? 0) + (nodesById.get(id)?.h ?? 0) / 2;
+
+  const packLayer = (list, desiredCenters) => {
+    // Anchor first item with a desired position; pack any leading unanchored feeders snugly above it.
+    const firstAnchored = list.findIndex((n) => desiredCenters.has(n.id));
+    if (firstAnchored > 0) {
+      const anchor = list[firstAnchored];
+      let topCursor = desiredCenters.get(anchor.id) - anchor.h / 2;
+      for (let i = firstAnchored - 1; i >= 0; i--) {
+        const n = list[i];
+        const y = topCursor - FLOW_GAP_Y - n.h;
+        posY.set(n.id, y);
+        topCursor = y;
+      }
+    }
+
+    let cursor = firstAnchored > 0
+      ? posY.get(list[firstAnchored - 1].id) + list[firstAnchored - 1].h + FLOW_GAP_Y
+      : 0;
+    let hasPlaced = firstAnchored > 0;
+    const startIdx = firstAnchored > 0 ? firstAnchored : 0;
+
+    for (let i = startIdx; i < list.length; i++) {
+      const n = list[i];
+      const desired = desiredCenters.get(n.id);
+      let y;
+      if (desired !== undefined) {
+        y = desired - n.h / 2;
+        if (hasPlaced && y < cursor) y = cursor;
+      } else {
+        y = hasPlaced ? cursor : 0;
+      }
+      posY.set(n.id, y);
+      cursor = y + n.h + FLOW_GAP_Y;
+      hasPlaced = true;
+    }
+  };
+
+  // Forward placement (left -> right)
+  for (let l = 0; l <= maxLayer; l++) {
+    const desired = new Map();
+    if (l > 0) {
+      for (const n of layers[l]) {
+        const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l && posY.has(pid));
+        if (preds.length) {
+          desired.set(n.id, preds.reduce((sum, pid) => sum + centerOf(pid), 0) / preds.length);
+        }
+      }
+    }
+    packLayer(layers[l], desired);
+  }
+
+  // Backward refinement (right -> left) blending predecessors and successors so corridors stay straight.
+  for (let l = maxLayer - 1; l >= 0; l--) {
+    const desired = new Map();
+    for (const n of layers[l]) {
+      const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l && posY.has(pid));
+      const succs = vOut.get(n.id).filter((vid) => (layer.get(vid) ?? 0) > l && posY.has(vid));
+      if (l > 0 && preds.length === 0) {
+        // Leave pulled-right feeders unanchored so packLayer hugs them cleanly outside the corridor.
+        continue;
+      }
+      if (preds.length && succs.length) {
+        const pAvg = preds.reduce((sum, pid) => sum + centerOf(pid), 0) / preds.length;
+        const sAvg = succs.reduce((sum, vid) => sum + centerOf(vid), 0) / succs.length;
+        desired.set(n.id, (pAvg + sAvg) / 2);
+      } else if (succs.length) {
+        desired.set(n.id, succs.reduce((sum, vid) => sum + centerOf(vid), 0) / succs.length);
+      } else if (posY.has(n.id)) {
+        desired.set(n.id, centerOf(n.id));
+      }
+    }
+    packLayer(layers[l], desired);
+  }
+
+  // Final forward settle on real + dummy nodes in case layer 0 shifted during backward refinement.
+  for (let l = 1; l <= maxLayer; l++) {
+    const desired = new Map();
+    for (const n of layers[l]) {
+      const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l && posY.has(pid));
+      const succs = vOut.get(n.id).filter((vid) => (layer.get(vid) ?? 0) > l && posY.has(vid));
+      if (preds.length === 0) continue;
+      const pAvg = preds.reduce((sum, pid) => sum + centerOf(pid), 0) / preds.length;
+      if (succs.length) {
+        const sAvg = succs.reduce((sum, vid) => sum + centerOf(vid), 0) / succs.length;
+        desired.set(n.id, (pAvg + sAvg) / 2);
+      } else {
+        desired.set(n.id, pAvg);
+      }
+    }
+    packLayer(layers[l], desired);
+  }
+
+  // Normalize vertical origin to startY using real cards and snap coordinates to grid.
+  let minY = Infinity;
+  for (const c of compCards) {
+    const y = posY.get(c.id) ?? 0;
+    if (y < minY) minY = y;
+  }
+  if (!Number.isFinite(minY)) minY = 0;
+
+  let maxBottom = startY;
+  const stepX = CARD_WIDTH + FLOW_GAP_X;
+  for (let l = 0; l <= maxLayer; l++) {
+    const x = snapGrid(startX + l * stepX);
+    let prevBottom = -Infinity;
+    for (const n of layers[l]) {
+      let y = snapGrid(startY + ((posY.get(n.id) ?? 0) - minY));
+      if (prevBottom !== -Infinity && y < prevBottom + FLOW_GAP_Y) {
+        y = snapGrid(prevBottom + FLOW_GAP_Y);
+      }
+      prevBottom = y + n.h;
+      if (!n.isDummy && n.card) {
+        n.card.x = x;
+        n.card.y = y;
+        if (prevBottom > maxBottom) maxBottom = prevBottom;
+      }
+    }
+  }
+
+  return { maxY: maxBottom, columns: maxLayer + 1 };
+}
+
+function connectedComponents(cards, liveEdges) {
+  const byId = new Map(cards.map((c) => [c.id, c]));
+  const undir = new Map(cards.map((c) => [c.id, new Set()]));
+  for (const e of liveEdges) {
+    if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) continue;
+    undir.get(e.from).add(e.to);
+    undir.get(e.to).add(e.from);
+  }
+  const seen = new Set();
+  const connected = [];
+  const isolated = [];
+  for (const c of cards) {
+    if (seen.has(c.id)) continue;
+    if (undir.get(c.id).size === 0) {
+      seen.add(c.id);
+      isolated.push(c);
+      continue;
+    }
+    const comp = [];
+    const stack = [c.id];
+    seen.add(c.id);
+    while (stack.length) {
+      const cur = stack.pop();
+      comp.push(byId.get(cur));
+      for (const nxt of undir.get(cur)) {
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          stack.push(nxt);
+        }
+      }
+    }
+    connected.push(comp);
+  }
+  connected.sort((a, b) => (b.length - a.length) || a[0].code.localeCompare(b[0].code));
+  return { connected, isolated };
+}
+
+export async function autoFlowComponent(space, cardId, measuredHeights = null) {
+  const board = getCachedBoard(space);
+  if (!board || !board.cards.length) return false;
+  const anchor = board.cards.find((c) => c.id === cardId);
+  if (!anchor) return false;
+  const showArchived = Boolean(anchor.archived);
+  const pool = board.cards.filter((c) => Boolean(c.archived) === showArchived);
+  const validIds = new Set(pool.map((c) => c.id));
+  const liveDepEdges = depEdges(board).filter(
+    (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
+  );
+  const { connected } = connectedComponents(pool, liveDepEdges);
+  const comp = connected.find((list) => list.some((c) => c.id === cardId));
+  if (!comp || comp.length < 2) return false;
+
+  const heightOf = (c) => measuredHeights?.get(c.id) ?? estimateCardHeight(c);
+  const compIds = new Set(comp.map((c) => c.id));
+  const compEdges = liveDepEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
+  const startX = snapGrid(Math.min(...comp.map((c) => c.x)));
+  const startY = snapGrid(Math.min(...comp.map((c) => c.y)));
+  layoutFlowComponent(comp, compEdges, heightOf, startX, startY);
+  await saveBoard(board, space);
+  return true;
+}
+
+export async function autoArrangeBoard(space, viewportWidth = 360, measuredHeights = null, options = {}) {
+  const board = getCachedBoard(space);
+  if (!board || !board.cards.length) return;
+  const showArchived = Boolean(options?.archived);
+  const targetCards = board.cards.filter((c) => Boolean(c.archived) === showArchived);
+  if (!targetCards.length) return;
+  const heightOf = (c) => measuredHeights?.get(c.id) ?? estimateCardHeight(c);
+  const validIds = new Set(targetCards.map((c) => c.id));
+  const liveDepEdges = depEdges(board).filter(
+    (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
+  );
+  const hasLoops = loopEdges(board).some((e) => validIds.has(e.from) && validIds.has(e.to));
+
+  if (liveDepEdges.length > 0) {
+    const { connected, isolated } = connectedComponents(targetCards, liveDepEdges);
+    let curY = hasLoops ? 72 : 16;
+    let maxCols = 2;
+    for (const comp of connected) {
+      const compIds = new Set(comp.map((c) => c.id));
+      const compEdges = liveDepEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
+      const res = layoutFlowComponent(comp, compEdges, heightOf, 16, curY);
+      if (res.columns > maxCols) maxCols = res.columns;
+      curY = snapGrid(res.maxY + COMPONENT_GAP_Y);
+    }
+
+    if (isolated.length > 0) {
+      const cols = Math.max(1, Math.min(maxCols, isolated.length));
+      const colY = new Array(cols).fill(curY);
+      const statusRank = { doing: 0, todo: 1, done: 2 };
+      const sorted = [...isolated].sort((a, b) => {
+        const sr = (statusRank[a.status] ?? 1) - (statusRank[b.status] ?? 1);
+        return sr !== 0 ? sr : a.code.localeCompare(b.code);
+      });
+      for (const card of sorted) {
+        let bestCol = 0;
+        for (let i = 1; i < cols; i++) {
+          if (colY[i] < colY[bestCol]) bestCol = i;
+        }
+        card.x = snapGrid(16 + bestCol * (CARD_WIDTH + CARD_GAP_X));
+        card.y = snapGrid(colY[bestCol]);
+        colY[bestCol] = card.y + heightOf(card) + CARD_GAP_Y;
+      }
+    }
+
+    await saveBoard(board, space);
+    return;
+  }
+
+  const cols = Math.max(1, Math.floor((viewportWidth - 24) / (CARD_WIDTH + CARD_GAP_X)));
+  const colY = new Array(cols).fill(16);
+  const statusRank = { doing: 0, todo: 1, done: 2 };
+  const sorted = [...targetCards].sort((a, b) => {
+    const sr = (statusRank[a.status] ?? 1) - (statusRank[b.status] ?? 1);
+    if (sr !== 0) return sr;
+    return a.code.localeCompare(b.code);
+  });
+  for (const card of sorted) {
+    let bestCol = 0;
+    for (let i = 1; i < cols; i++) {
+      if (colY[i] < colY[bestCol]) bestCol = i;
+    }
+    card.x = snapGrid(16 + bestCol * (CARD_WIDTH + CARD_GAP_X));
+    card.y = snapGrid(colY[bestCol]);
+    colY[bestCol] = card.y + heightOf(card) + CARD_GAP_Y;
+  }
+  board.pan = { x: 0, y: 0 };
+  await saveBoard(board, space);
+}
+
+export function resolveTerminalPaneAt(pos, panelBounds) {
+  if (!pos || !panelBounds) return null;
+  // Still inside the canvas panel: not a terminal target.
+  if (
+    pos.x >= panelBounds.x - 2 &&
+    pos.x <= panelBounds.x + panelBounds.width + 2 &&
+    pos.y >= panelBounds.y - 2 &&
+    pos.y <= panelBounds.y + panelBounds.height + 2
+  ) {
+    return null;
+  }
+  const space = spaces().find((s) => s.active);
+  const activeTab = space?.tabs?.find((t) => t.active);
+  if (!activeTab) return null;
+  const tabPanes = panes().filter((p) => p.tab === activeTab.id && p.terminal);
+  if (!tabPanes.length) return null;
+
+  const drag = getDragState();
+  const validPaneIds = new Set(tabPanes.map((p) => p.pane));
+  const candidates = [];
+  for (const [paneId, b] of drag.paneBounds.entries()) {
+    if (!validPaneIds.has(paneId)) continue;
+    if (
+      pos.x >= b.x - 4 &&
+      pos.x <= b.x + b.width + 4 &&
+      pos.y >= b.y - 4 &&
+      pos.y <= panelBounds.y + panelBounds.height + 8
+    ) {
+      candidates.push(b);
+    }
+  }
+  if (candidates.length) {
+    candidates.sort((a, b) => b.y - a.y);
+    return candidates[0];
+  }
+
+  // Fallback when pane header bounds haven't populated yet (e.g. single pane or other layout):
+  if (
+    pos.x < panelBounds.x - 8 &&
+    pos.y >= panelBounds.y - 4 &&
+    pos.y <= panelBounds.y + panelBounds.height + 4
+  ) {
+    const f = focused();
+    const target = tabPanes.find((p) => p.pane === f?.pane) ?? tabPanes[0];
+    if (target) {
+      return {
+        pane: target.pane,
+        terminal: target.terminal,
+        tab: target.tab,
+        label: target.name || target.program?.name || target.title || target.terminal,
+      };
+    }
+  }
+  return null;
+}
+
+export function pasteCardReferenceToPane(space, board, card, targetPane, cx) {
+  const refText = formatCardReference(board, card);
+  const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
+  cx.spawn(async (cx) => {
+    try {
+      await syncCardMarkdown(board, card, space);
+    } catch {
+      // Best-effort markdown sync before paste.
+    }
+    cx.write_to_clipboard(refText);
+    if (targetPane?.pane) {
+      run("pane.focus", { pane: targetPane.pane });
+    } else if (targetPane?.terminal) {
+      run("pane.focus", { terminal: targetPane.terminal });
+    }
+    await cx.sleep(40);
+    run("terminal.paste");
+    notify({
+      title: `Card #${card.code} referenciado`,
+      body: `${card.title} → ${targetLabel}`,
+      level: "info",
+      timeout: 2400,
+    });
+  });
+}
+
+export function pasteSkillReferenceToPane(space, targetPane, cx) {
+  const refText = formatSkillReference(space);
+  const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
+  cx.spawn(async (cx) => {
+    cx.write_to_clipboard(refText);
+    if (targetPane?.pane) {
+      run("pane.focus", { pane: targetPane.pane });
+    } else if (targetPane?.terminal) {
+      run("pane.focus", { terminal: targetPane.terminal });
+    }
+    await cx.sleep(40);
+    run("terminal.paste");
+    notify({
+      title: "Skill herdr-canvas colada",
+      body: `${space?.name || "Canvas"} → ${targetLabel}`,
+      level: "info",
+      timeout: 2400,
+    });
+  });
+}
+
+export function openCardCountForSpace(spaceId) {
+  const board = storeState().boards.get(spaceId);
+  if (!board) return 0;
+  return board.cards.filter((c) => !c.archived && c.status !== "done").length;
+}
+
+export function currentCanvasRev() {
+  return shared("canvas.rev") ?? 0;
+}

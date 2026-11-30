@@ -1,0 +1,1512 @@
+#!/usr/bin/env python3
+"""CLI helper for AI agents to manage Herdr Canvas cards and dependency edges per space."""
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import unicodedata
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+APP_HOME = Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config" / "herdr-app"))
+BOARDS_DIR = APP_HOME / "data" / "canvas" / "boards"
+CARDS_DIR = APP_HOME / "data" / "canvas" / "cards"
+
+CARD_WIDTH = 212
+GRID_SNAP = 8
+GAP_X = 28
+GAP_Y = 28
+DAG_GAP_X = 68
+DAG_GAP_Y = 32
+COMPONENT_GAP_Y = 56
+VALID_TYPES = ("idea", "feature", "fix", "task", "check")
+VALID_STATUSES = ("todo", "doing", "done")
+VALID_PRIORITIES = ("low", "med", "high")
+DEFAULT_LOOP_MAX = 5
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def snap(value: float) -> int:
+    return int(round(value / GRID_SNAP) * GRID_SNAP)
+
+
+def slugify(text: str, fallback: str = "space") -> str:
+    norm = unicodedata.normalize("NFD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    clean = re.sub(r"[^a-z0-9]+", "-", norm.lower()).strip("-")[:32]
+    return clean or fallback
+
+
+def space_key(space_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", str(space_id or "default"))
+
+
+def display_path(path: Path) -> str:
+    home = str(Path.home())
+    s = str(path)
+    return "~" + s[len(home):] if s.startswith(home + "/") else s
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def list_herdr_spaces() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            ["herdr-app", "ls"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data.get("spaces"), list):
+                return data["spaces"]
+    except Exception:
+        pass
+
+    active_id = None
+    view_path = APP_HOME / "view.json"
+    if view_path.exists():
+        try:
+            active_id = json.loads(view_path.read_text(encoding="utf-8")).get("active")
+        except Exception:
+            pass
+    out = []
+    if BOARDS_DIR.exists():
+        for file in sorted(BOARDS_DIR.glob("*.json")):
+            try:
+                b = json.loads(file.read_text(encoding="utf-8"))
+                sid = b.get("spaceId") or file.stem
+                out.append(
+                    {
+                        "id": sid,
+                        "name": b.get("spaceName") or sid,
+                        "folder": "",
+                        "active": sid == active_id,
+                    }
+                )
+            except Exception:
+                continue
+    return out
+
+
+def resolve_space(selector: str | None) -> dict:
+    spaces = list_herdr_spaces()
+    if selector:
+        sel = selector.strip()
+        for sp in spaces:
+            if sp.get("id") == sel:
+                return sp
+        for sp in spaces:
+            if (sp.get("name") or "").lower() == sel.lower():
+                return sp
+        for sp in spaces:
+            if sel.lower() in (sp.get("name") or "").lower():
+                return sp
+        if sel.startswith("sp"):
+            return {"id": sel, "name": sel, "folder": "", "active": False}
+        raise SystemExit(f"Space not found: {selector!r}. Run 'herdr-canvas spaces' to list available spaces.")
+
+    cwd = os.path.realpath(os.getcwd())
+    home = os.path.realpath(str(Path.home()))
+    best = None
+    best_len = -1
+    for sp in spaces:
+        folder = sp.get("folder") or ""
+        if not folder:
+            continue
+        rfolder = os.path.realpath(folder)
+        if rfolder == home:
+            continue
+        if cwd == rfolder or cwd.startswith(rfolder + os.sep):
+            if len(rfolder) > best_len:
+                best = sp
+                best_len = len(rfolder)
+    if best is not None:
+        return best
+
+    for sp in spaces:
+        if sp.get("active"):
+            return sp
+    if spaces:
+        return spaces[0]
+    raise SystemExit("No Herdr spaces found. Pass --space <id> explicitly.")
+
+
+def board_path(space_id: str) -> Path:
+    return BOARDS_DIR / f"{space_key(space_id)}.json"
+
+
+def default_board(space: dict) -> dict:
+    sid = space["id"]
+    name = space.get("name") or "Space"
+    return {
+        "version": 1,
+        "spaceId": sid,
+        "spaceName": name,
+        "spaceSlug": f"{slugify(name, 'space')}-{space_key(sid)[-4:]}",
+        "nextNum": 1,
+        "pan": {"x": 0, "y": 0},
+        "zoom": 1,
+        "autoFlow": False,
+        "cards": [],
+        "edges": [],
+    }
+
+
+def load_board(space: dict) -> dict:
+    path = board_path(space["id"])
+    base = default_board(space)
+    if not path.exists():
+        return base
+    data = json.loads(path.read_text(encoding="utf-8"))
+    board = {
+        **base,
+        **data,
+        "spaceId": space["id"],
+        "spaceName": space.get("name") or data.get("spaceName") or "Space",
+        "pan": {
+            "x": int(data.get("pan", {}).get("x", 0) or 0),
+            "y": int(data.get("pan", {}).get("y", 0) or 0),
+        },
+        "zoom": float(data.get("zoom", 1) or 1),
+        "autoFlow": bool(data.get("autoFlow", False)),
+        "cards": data.get("cards") if isinstance(data.get("cards"), list) else [],
+        "edges": data.get("edges") if isinstance(data.get("edges"), list) else [],
+    }
+    if not board.get("spaceSlug"):
+        board["spaceSlug"] = base["spaceSlug"]
+    return board
+
+
+def card_md_path(board: dict, card: dict) -> Path:
+    return CARDS_DIR / board["spaceSlug"] / f"{card['code']}.md"
+
+
+def is_loop_edge(edge: dict) -> bool:
+    return edge.get("kind") == "loop"
+
+
+def dep_edges(board: dict) -> list[dict]:
+    return [e for e in board["edges"] if not is_loop_edge(e)]
+
+
+def loop_edges(board: dict) -> list[dict]:
+    return [e for e in board["edges"] if is_loop_edge(e)]
+
+
+def next_loop_code(board: dict) -> str:
+    used = {str(e.get("loopId") or "").upper() for e in loop_edges(board)}
+    n = 1
+    while f"L-{n:02d}" in used:
+        n += 1
+    return f"L-{n:02d}"
+
+
+def has_dep_path(board: dict, start_id: str, target_id: str) -> bool:
+    if start_id == target_id:
+        return True
+    adj: dict[str, list[str]] = {}
+    for e in dep_edges(board):
+        adj.setdefault(e.get("from"), []).append(e.get("to"))
+    seen = {start_id}
+    q = deque([start_id])
+    while q:
+        u = q.popleft()
+        for v in adj.get(u, []):
+            if v == target_id:
+                return True
+            if v not in seen:
+                seen.add(v)
+                q.append(v)
+    return False
+
+
+def compute_loop_nodes(board: dict, edge: dict) -> list[dict]:
+    by_id = {c["id"]: c for c in board["cards"]}
+    entry_id = edge.get("to")
+    gate_id = edge.get("from")
+    if entry_id not in by_id or gate_id not in by_id:
+        return []
+    fwd_adj: dict[str, list[str]] = {}
+    rev_adj: dict[str, list[str]] = {}
+    for e in dep_edges(board):
+        u, v = e.get("from"), e.get("to")
+        if u in by_id and v in by_id and u != v:
+            fwd_adj.setdefault(u, []).append(v)
+            rev_adj.setdefault(v, []).append(u)
+
+    def walk(start: str, adj: dict[str, list[str]]) -> set[str]:
+        seen = {start}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            for nxt in adj.get(cur, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        return seen
+
+    in_cycle = {entry_id, gate_id} | (walk(entry_id, fwd_adj) & walk(gate_id, rev_adj))
+    dist = {entry_id: 0}
+    q = deque([entry_id])
+    while q:
+        u = q.popleft()
+        for v in fwd_adj.get(u, []):
+            if v in in_cycle and dist.get(v, -1) < dist[u] + 1:
+                dist[v] = dist[u] + 1
+                q.append(v)
+
+    def sort_key(cid: str) -> tuple[int, int, str]:
+        if cid == entry_id:
+            return (0, 0, "")
+        if cid == gate_id:
+            return (2, 0, "")
+        return (1, dist.get(cid, 1), by_id[cid].get("code", ""))
+
+    return [by_id[cid] for cid in sorted(in_cycle, key=sort_key)]
+
+
+def compute_card_loops(board: dict, card_id: str) -> list[dict]:
+    by_id = {c["id"]: c for c in board["cards"]}
+    deps = dep_edges(board)
+    out = []
+    for edge in loop_edges(board):
+        cycle_cards = compute_loop_nodes(board, edge)
+        cycle_ids = {c["id"] for c in cycle_cards}
+        if card_id not in cycle_ids:
+            continue
+        entry_card = by_id.get(edge.get("to"))
+        gate_card = by_id.get(edge.get("from"))
+        if not entry_card or not gate_card:
+            continue
+        role = "entry" if card_id == entry_card["id"] else ("gate" if card_id == gate_card["id"] else "step")
+        nxt = [by_id[e["to"]]["code"] for e in deps if e.get("from") == card_id and e.get("to") in cycle_ids and e.get("to") in by_id]
+        on_pass = [by_id[e["to"]]["code"] for e in deps if e.get("from") == gate_card["id"] and e.get("to") not in cycle_ids and e.get("to") in by_id]
+        out.append({
+            "id": edge.get("loopId") or "L-01",
+            "edgeId": edge.get("id"),
+            "role": role,
+            "nodes": [c["code"] for c in cycle_cards],
+            "entry": entry_card["code"],
+            "gate": gate_card["code"],
+            "until": str(edge.get("until") or "").strip(),
+            "iteration": max(1, int(edge.get("iteration") or 1)),
+            "maxIterations": max(1, int(edge.get("maxIterations") or DEFAULT_LOOP_MAX)),
+            "passed": bool(edge.get("passed") or gate_card.get("status") == "done"),
+            "next": nxt,
+            "onPass": on_pass,
+            "history": edge.get("history") if isinstance(edge.get("history"), list) else [],
+        })
+    return out
+
+
+def card_relations(board: dict, card_id: str) -> tuple[list[str], list[str]]:
+    by_id = {c["id"]: c for c in board["cards"]}
+    deps = [by_id[e["from"]]["code"] for e in dep_edges(board) if e.get("to") == card_id and e.get("from") in by_id]
+    blocks = [by_id[e["to"]]["code"] for e in dep_edges(board) if e.get("from") == card_id and e.get("to") in by_id]
+    return deps, blocks
+
+
+def render_card_md(board: dict, card: dict, space: dict) -> str:
+    deps, blocks = card_relations(board, card["id"])
+    images = card.get("images") if isinstance(card.get("images"), list) else []
+    loops = compute_card_loops(board, card["id"])
+    lines = [
+        "---",
+        f"id: {card['code']}",
+        f"type: {card['type']}",
+        f"status: {card['status']}",
+        f"priority: {card.get('priority') or 'med'}",
+        f"space: {space.get('name') or board.get('spaceName') or board['spaceId']}",
+    ]
+    if space.get("folder"):
+        lines.append(f"folder: {space['folder']}")
+    if card.get("archived"):
+        lines.append("archived: true")
+    if deps:
+        lines.append(f"depends_on: [{', '.join(deps)}]")
+    if blocks:
+        lines.append(f"blocks: [{', '.join(blocks)}]")
+    if loops:
+        lines.append("loops:")
+        for lp in loops:
+            lines.append(f"  - id: {lp['id']}")
+            lines.append(f"    role: {lp['role']}")
+            lines.append(f"    nodes: [{', '.join(lp['nodes'])}]")
+            lines.append(f"    entry: {lp['entry']}")
+            lines.append(f"    gate: {lp['gate']}")
+            if lp["until"]:
+                lines.append(f"    until: {json.dumps(lp['until'], ensure_ascii=False)}")
+            lines.append(f"    iteration: {lp['iteration']}")
+            lines.append(f"    max_iterations: {lp['maxIterations']}")
+            if lp["passed"]:
+                lines.append("    passed: true")
+            if lp["role"] == "entry":
+                lines.append(f"    reentry_from: {lp['gate']}")
+                if lp["next"]:
+                    lines.append(f"    next: [{', '.join(lp['next'])}]")
+            elif lp["role"] == "step":
+                if lp["next"]:
+                    lines.append(f"    next: [{', '.join(lp['next'])}]")
+            elif lp["role"] == "gate":
+                lines.append(f"    on_fail: {lp['entry']}")
+                lines.append(f"    on_pass: [{', '.join(lp['onPass'])}]")
+    if images:
+        img_list = ", ".join(str(im.get("relPath") or im.get("absPath") or "") for im in images if isinstance(im, dict))
+        if img_list:
+            lines.append(f"images: [{img_list}]")
+    lines.append(f"updated: {card.get('updatedAt') or now_iso()}")
+    lines.extend(["---", "", f"# {card.get('title') or 'Untitled'}", ""])
+    body = (card.get("body") or "").rstrip()
+    if body:
+        lines.extend([body, ""])
+    if images:
+        lines.append("<!-- canvas-images -->")
+        for im in images:
+            if not isinstance(im, dict):
+                continue
+            target = im.get("absPath") or im.get("relPath") or ""
+            rel = im.get("relPath") or ""
+            title_suffix = f' "{rel}"' if rel and rel != target else ""
+            lines.append(f"[imagem {im.get('num', 1)}]: {target}{title_suffix}")
+        lines.append("")
+    loops_with_history = [lp for lp in loops if lp["history"]]
+    if loops_with_history:
+        lines.append("<!-- canvas-loop-log -->")
+        for lp in loops_with_history:
+            lines.append(f"## Histórico do loop ({lp['id']})")
+            for h in lp["history"]:
+                stamp = str(h.get("at") or "").replace("T", " ")[:16]
+                reason = f": {h['reason']}" if h.get("reason") else ""
+                lines.append(f"- Iteração {h.get('iteration', 1)} → {h.get('nextIteration', 2)}" + (f" ({stamp})" if stamp else "") + reason)
+            lines.append("")
+    return "\n".join(lines)
+
+
+def save_board_and_cards(board: dict, space: dict, cards_to_sync: list[dict] | None = None) -> None:
+    board["spaceName"] = space.get("name") or board.get("spaceName")
+    atomic_write_text(board_path(board["spaceId"]), json.dumps(board, indent=2, ensure_ascii=False) + "\n")
+    for card in cards_to_sync or []:
+        atomic_write_text(card_md_path(board, card), render_card_md(board, card, space))
+
+
+def wrap_line_count(text: str, max_chars: int) -> int:
+    lines = 0
+    for raw_line in text.splitlines() or [""]:
+        words = raw_line.strip().split()
+        if not words:
+            lines += 1
+            continue
+        cur = 0
+        count = 1
+        for w in words:
+            if cur == 0:
+                if len(w) > max_chars:
+                    count += math.ceil(len(w) / max_chars) - 1
+                    cur = len(w) % max_chars or max_chars
+                else:
+                    cur = len(w)
+            elif cur + 1 + len(w) <= max_chars:
+                cur += 1 + len(w)
+            else:
+                count += 1
+                if len(w) > max_chars:
+                    count += math.ceil(len(w) / max_chars) - 1
+                    cur = len(w) % max_chars or max_chars
+                else:
+                    cur = len(w)
+        lines += count
+    return lines
+
+
+def estimate_height(card: dict) -> int:
+    title = (card.get("title") or "").strip()
+    body = (card.get("body") or "").strip()
+    preview_raw = re.sub(r"^\s*[-*]\s+\[[ xX]\]\s*", "• ", body, flags=re.MULTILINE).strip()
+    preview = preview_raw[:125] + "…" if len(preview_raw) > 125 else preview_raw
+    title_lines = min(6, max(1, wrap_line_count(title or "Card", 19)))
+    body_lines = min(10, wrap_line_count(preview, 22)) if preview else 0
+    return 92 + title_lines * 20 + (body_lines * 18 + 8 if body_lines else 0)
+
+
+def rect_overlaps(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int, pad: int = 24) -> bool:
+    return not (ax + aw + pad <= bx or bx + bw + pad <= ax or ay + ah + pad <= by or by + bh + pad <= ay)
+
+
+def collides_any(x: int, y: int, h: int, cards: list[dict], ignore_id: str | None = None) -> bool:
+    for c in cards:
+        if ignore_id and c.get("id") == ignore_id:
+            continue
+        if rect_overlaps(x, y, CARD_WIDTH, h, int(c.get("x", 0)), int(c.get("y", 0)), CARD_WIDTH, estimate_height(c)):
+            return True
+    return False
+
+
+def find_card(board: dict, ref: str) -> dict | None:
+    needle = ref.strip().lstrip("#").upper()
+    for c in board["cards"]:
+        if c.get("code", "").upper() == needle or c.get("id") == ref.strip():
+            return c
+    return None
+
+
+def pick_position(
+    board: dict,
+    new_height: int,
+    x: int | None = None,
+    y: int | None = None,
+    near: str | None = None,
+    side: str = "below",
+    column: int | None = None,
+    cols: int = 2,
+    after_cards: list[dict] | None = None,
+) -> tuple[int, int]:
+    cards = [c for c in board["cards"] if not c.get("archived")]
+    if x is not None and y is not None:
+        return snap(x), snap(y)
+
+    if near:
+        anchor = find_card(board, near)
+        if not anchor:
+            raise SystemExit(f"Anchor card not found for --near: {near!r}")
+        ax = int(anchor.get("x", 16))
+        ay = int(anchor.get("y", 16))
+        ah = estimate_height(anchor)
+        if side == "right":
+            cx, cy = snap(ax + CARD_WIDTH + DAG_GAP_X), snap(ay)
+            for _ in range(30):
+                if not collides_any(cx, cy, new_height, cards):
+                    return cx, cy
+                cy = snap(cy + 136)
+            return cx, cy
+        cx, cy = snap(ax), snap(ay + ah + GAP_Y)
+        for _ in range(30):
+            if not collides_any(cx, cy, new_height, cards):
+                return cx, cy
+            cy = snap(cy + 40)
+        return cx, cy
+
+    if after_cards:
+        # Place cleanly to the right of the rightmost prerequisite, stacking parallel branches vertically.
+        max_x = max(int(c.get("x", 16)) for c in after_cards)
+        avg_y = sum(int(c.get("y", 16)) for c in after_cards) / len(after_cards)
+        cx = snap(max_x + CARD_WIDTH + DAG_GAP_X)
+        cy = snap(avg_y)
+        for _ in range(40):
+            if not collides_any(cx, cy, new_height, cards):
+                return cx, cy
+            cy = snap(cy + 32)
+        return cx, cy
+
+    if column is not None:
+        col = max(0, int(column))
+        stride = CARD_WIDTH + (DAG_GAP_X if board["edges"] else GAP_X)
+        cx = snap(16 + col * stride)
+        col_bottom = 16
+        for c in cards:
+            if abs(int(c.get("x", 0)) - cx) < CARD_WIDTH * 0.7:
+                col_bottom = max(col_bottom, int(c.get("y", 0)) + estimate_height(c) + GAP_Y)
+        cy = snap(col_bottom)
+        while collides_any(cx, cy, new_height, cards):
+            cy = snap(cy + 24)
+        return cx, cy
+
+    step_x = CARD_WIDTH + GAP_X
+    col_bottoms = [16] * max(1, cols)
+    for c in cards:
+        col_idx = max(0, min(cols - 1, round((int(c.get("x", 16)) - 16) / step_x)))
+        col_bottoms[col_idx] = max(col_bottoms[col_idx], int(c.get("y", 16)) + estimate_height(c) + GAP_Y)
+
+    order = sorted(range(cols), key=lambda i: col_bottoms[i])
+    for col_idx in order:
+        cx = snap(16 + col_idx * step_x)
+        cy = snap(col_bottoms[col_idx])
+        if not collides_any(cx, cy, new_height, cards):
+            return cx, cy
+
+    for row in range(60):
+        for col_idx in range(cols):
+            cx = snap(16 + col_idx * step_x)
+            cy = snap(16 + row * 128)
+            if not collides_any(cx, cy, new_height, cards):
+                return cx, cy
+    return 16, 16
+
+
+def next_code(board: dict) -> str:
+    used = {c.get("code", "").upper() for c in board["cards"]}
+    num = max(1, int(board.get("nextNum") or 1))
+    while f"C-{num:02d}" in used:
+        num += 1
+    board["nextNum"] = num + 1
+    return f"C-{num:02d}"
+
+
+def format_ref(board: dict, card: dict) -> str:
+    md = display_path(card_md_path(board, card))
+    title = re.sub(r"\s+", " ", str(card.get("title") or "Untitled")).strip().replace('"', "'")
+    return f'[card #{card["code"]} · {card["type"]} · "{title}" · {md}]'
+
+
+def add_edge(board: dict, from_card: dict, to_card: dict) -> tuple[dict, bool]:
+    if from_card["id"] == to_card["id"]:
+        raise SystemExit("Cannot connect a card to itself.")
+    for e in board["edges"]:
+        if e.get("from") == from_card["id"] and e.get("to") == to_card["id"]:
+            return e, False
+    edge = {
+        "id": f"edge_{int(datetime.now(timezone.utc).timestamp() * 1000):x}_{from_card['code'].lower()}_{to_card['code'].lower()}",
+        "from": from_card["id"],
+        "to": to_card["id"],
+    }
+    board["edges"].append(edge)
+    return edge, True
+
+
+def cmd_spaces(args: argparse.Namespace) -> None:
+    spaces = list_herdr_spaces()
+    if args.json:
+        print(json.dumps(spaces, indent=2, ensure_ascii=False))
+        return
+    for sp in spaces:
+        mark = "*" if sp.get("active") else " "
+        print(f"{mark} {sp.get('id')}  {sp.get('name')}  ({sp.get('folder') or ''})")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    if getattr(args, "all", False):
+        cards = board["cards"]
+    elif getattr(args, "archived", False):
+        cards = [c for c in board["cards"] if c.get("archived")]
+    else:
+        cards = [c for c in board["cards"] if not c.get("archived")]
+    if args.status:
+        cards = [c for c in cards if c.get("status") == args.status]
+    if args.type:
+        cards = [c for c in cards if c.get("type") == args.type]
+    by_id = {c["id"]: c for c in board["cards"]}
+    if args.json:
+        out_cards = []
+        for c in cards:
+            deps, blocks = card_relations(board, c["id"])
+            out_cards.append(
+                {
+                    **c,
+                    "dependsOn": deps,
+                    "blocks": blocks,
+                    "mdPath": display_path(card_md_path(board, c)),
+                    "ref": format_ref(board, c),
+                }
+            )
+        out_edges = [
+            {
+                "id": e.get("id"),
+                "from": by_id[e["from"]]["code"],
+                "to": by_id[e["to"]]["code"],
+            }
+            for e in board["edges"]
+            if e.get("from") in by_id and e.get("to") in by_id
+        ]
+        print(json.dumps({"space": space, "cards": out_cards, "edges": out_edges}, indent=2, ensure_ascii=False))
+        return
+    print(f"Space: {space.get('name')} ({space.get('id')}) — {len(cards)} card(s), {len(board['edges'])} edge(s)")
+    for c in cards:
+        deps, blocks = card_relations(board, c["id"])
+        rel = []
+        if deps:
+            rel.append(f"← {','.join(deps)}")
+        if blocks:
+            rel.append(f"→ {','.join(blocks)}")
+        rel_str = f"  [{' | '.join(rel)}]" if rel else ""
+        print(
+            f"  #{c['code']} [{c['type']}/{c['status']}/{c.get('priority', 'med')}] "
+            f"({c.get('x', 0)},{c.get('y', 0)}) {c['title']}{rel_str}"
+        )
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    after_cards = []
+    for code in args.after or []:
+        dep = find_card(board, code)
+        if not dep:
+            raise SystemExit(f"Prerequisite card not found for --after: {code!r}")
+        after_cards.append(dep)
+
+    body = (args.body or "").replace("\\n", "\n").rstrip()
+    draft = {"title": args.title.strip(), "body": body}
+    est_h = estimate_height(draft)
+    x, y = pick_position(
+        board,
+        est_h,
+        x=args.x,
+        y=args.y,
+        near=args.near,
+        side=args.side,
+        column=args.column,
+        cols=args.cols,
+        after_cards=after_cards or None,
+    )
+    max_z = max((int(c.get("z") or 0) for c in board["cards"]), default=0)
+    now = now_iso()
+    code = next_code(board)
+    card = {
+        "id": f"card_{int(datetime.now(timezone.utc).timestamp() * 1000):x}_{code.lower().replace('-', '')}",
+        "code": code,
+        "type": args.type,
+        "status": args.status,
+        "priority": args.priority,
+        "title": args.title.strip(),
+        "body": body,
+        "images": [],
+        "archived": False,
+        "x": x,
+        "y": y,
+        "z": max_z + 1,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    board["cards"].append(card)
+    synced = [card]
+    for dep in after_cards:
+        add_edge(board, dep, card)
+        synced.append(dep)
+    if after_cards and board.get("autoFlow"):
+        arrange_by_deps(board)
+    save_board_and_cards(board, space, synced)
+    md = display_path(card_md_path(board, card))
+    if args.json:
+        print(json.dumps({"space": space, "card": card, "mdPath": md, "ref": format_ref(board, card)}, indent=2, ensure_ascii=False))
+        return
+    deps_msg = f" after {', '.join('#' + d['code'] for d in after_cards)}" if after_cards else ""
+    print(f"Created #{card['code']} ({card['type']}/{card['status']}) at ({x}, {y}){deps_msg} in {space.get('name')}")
+    print(f"File: {md}")
+    print(f"Ref:  {format_ref(board, card)}")
+
+
+def toggle_checklist(body: str, needle: str, checked: bool) -> str:
+    mark = "x" if checked else " "
+    out = []
+    matched = False
+    for line in body.splitlines():
+        if not matched and re.match(r"^\s*[-*]\s+\[[ xX]\]", line) and needle.lower() in line.lower():
+            line = re.sub(r"\[[ xX]\]", f"[{mark}]", line, count=1)
+            matched = True
+        out.append(line)
+    return "\n".join(out)
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r} in space {space.get('name')}")
+    if args.title is not None:
+        card["title"] = args.title.strip()
+    if args.type is not None:
+        card["type"] = args.type
+    if args.status is not None:
+        card["status"] = args.status
+    if args.priority is not None:
+        card["priority"] = args.priority
+    if args.body is not None:
+        card["body"] = args.body.replace("\\n", "\n").rstrip()
+    if args.append:
+        extra = args.append.replace("\\n", "\n").rstrip()
+        cur = (card.get("body") or "").rstrip()
+        card["body"] = f"{cur}\n{extra}".strip() if cur else extra
+    for item in args.check or []:
+        card["body"] = toggle_checklist(card.get("body") or "", item, True)
+    for item in args.uncheck or []:
+        card["body"] = toggle_checklist(card.get("body") or "", item, False)
+    if args.x is not None:
+        card["x"] = snap(args.x)
+    if args.y is not None:
+        card["y"] = snap(args.y)
+    card["updatedAt"] = now_iso()
+    save_board_and_cards(board, space, [card])
+    if args.json:
+        print(json.dumps({"space": space, "card": card, "ref": format_ref(board, card)}, indent=2, ensure_ascii=False))
+        return
+    print(f"Updated #{card['code']} ({card['type']}/{card['status']}) at ({card['x']}, {card['y']})")
+
+
+def cmd_connect(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    src = find_card(board, args.src)
+    dst = find_card(board, args.dst)
+    if not src:
+        raise SystemExit(f"Source card not found: {args.src!r}")
+    if not dst:
+        raise SystemExit(f"Target card not found: {args.dst!r}")
+    edge, created = add_edge(board, src, dst)
+    if created:
+        if board.get("autoFlow"):
+            arrange_by_deps(board)
+        save_board_and_cards(board, space, [src, dst])
+        print(f"Connected #{src['code']} → #{dst['code']} in {space.get('name')}")
+    else:
+        print(f"Already connected: #{src['code']} → #{dst['code']}")
+
+
+def cmd_disconnect(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    if args.all:
+        card = find_card(board, args.src)
+        if not card:
+            raise SystemExit(f"Card not found: {args.src!r}")
+        touched_ids = {card["id"]}
+        kept = []
+        removed = 0
+        for e in board["edges"]:
+            if e.get("from") == card["id"] or e.get("to") == card["id"]:
+                touched_ids.add(e.get("from"))
+                touched_ids.add(e.get("to"))
+                removed += 1
+            else:
+                kept.append(e)
+        board["edges"] = kept
+        touched = [c for c in board["cards"] if c["id"] in touched_ids]
+        save_board_and_cards(board, space, touched)
+        print(f"Removed {removed} connection(s) touching #{card['code']}")
+        return
+
+    if not args.dst:
+        raise SystemExit("Provide both <from> and <to>, or use --all <card>.")
+    src = find_card(board, args.src)
+    dst = find_card(board, args.dst)
+    if not src or not dst:
+        raise SystemExit("Source or target card not found.")
+    before = len(board["edges"])
+    board["edges"] = [e for e in board["edges"] if not (e.get("from") == src["id"] and e.get("to") == dst["id"])]
+    if len(board["edges"]) == before:
+        print(f"No connection found between #{src['code']} and #{dst['code']}")
+        return
+    save_board_and_cards(board, space, [src, dst])
+    print(f"Disconnected #{src['code']} → #{dst['code']}")
+
+
+def cmd_move(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    card["x"] = snap(args.x)
+    card["y"] = snap(args.y)
+    card["updatedAt"] = now_iso()
+    save_board_and_cards(board, space, [card])
+    print(f"Moved #{card['code']} to ({card['x']}, {card['y']})")
+
+
+def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_x: int, start_y: int) -> tuple[int, int]:
+    id_set = {c["id"] for c in comp_cards}
+    out_adj: dict[str, list[str]] = {c["id"]: [] for c in comp_cards}
+    in_adj: dict[str, list[str]] = {c["id"]: [] for c in comp_cards}
+    for e in comp_edges:
+        u, v = e.get("from"), e.get("to")
+        if u not in id_set or v not in id_set or u == v:
+            continue
+        if v not in out_adj[u]:
+            out_adj[u].append(v)
+        if u not in in_adj[v]:
+            in_adj[v].append(u)
+
+    def root_key(c: dict) -> tuple[int, str]:
+        return (-len(out_adj[c["id"]]), c.get("code", ""))
+
+    indeg = {c["id"]: len(in_adj[c["id"]]) for c in comp_cards}
+    layer: dict[str, int] = {}
+    visited: set[str] = set()
+    q: deque[str] = deque()
+    for c in sorted(comp_cards, key=root_key):
+        if indeg[c["id"]] == 0:
+            layer[c["id"]] = 0
+            q.append(c["id"])
+
+    while len(visited) < len(comp_cards):
+        if not q:
+            rem = sorted(
+                (c for c in comp_cards if c["id"] not in visited),
+                key=lambda c: (indeg[c["id"]], -len(out_adj[c["id"]]), c.get("code", "")),
+            )
+            pick = rem[0]
+            parent_layers = [layer[pid] for pid in in_adj[pick["id"]] if pid in layer]
+            layer[pick["id"]] = (max(parent_layers) + 1) if parent_layers else 0
+            q.append(pick["id"])
+        while q:
+            u = q.popleft()
+            if u in visited:
+                continue
+            visited.add(u)
+            lu = layer.get(u, 0)
+            for v in out_adj[u]:
+                if v in visited:
+                    continue
+                layer[v] = max(layer.get(v, 0), lu + 1)
+                indeg[v] = max(0, indeg[v] - 1)
+                if indeg[v] == 0:
+                    q.append(v)
+
+    for c in comp_cards:
+        cid = c["id"]
+        if not in_adj[cid] and out_adj[cid]:
+            min_child = min(layer.get(vid, 0) for vid in out_adj[cid])
+            if min_child > 1:
+                layer[cid] = min_child - 1
+
+    min_l = min(layer.get(c["id"], 0) for c in comp_cards)
+    max_l = 0
+    for c in comp_cards:
+        l = layer.get(c["id"], 0) - min_l
+        layer[c["id"]] = l
+        if l > max_l:
+            max_l = l
+
+    # Expand long edges (> 1 layer) with virtual corridor nodes so cards never cover passing arrows.
+    corridor_height = 44
+    nodes: dict[str, dict] = {}
+    v_out: dict[str, list[str]] = {}
+    v_in: dict[str, list[str]] = {}
+    for c in comp_cards:
+        cid = c["id"]
+        nodes[cid] = {"id": cid, "code": c.get("code", ""), "card": c, "is_dummy": False, "h": estimate_height(c)}
+        v_out[cid] = []
+        v_in[cid] = []
+
+    def add_v_edge(u: str, v: str) -> None:
+        if v not in v_out[u]:
+            v_out[u].append(v)
+        if u not in v_in[v]:
+            v_in[v].append(u)
+
+    dummy_seq = 0
+    for c in comp_cards:
+        cid = c["id"]
+        lu = layer[cid]
+        for vid in out_adj[cid]:
+            lv = layer[vid]
+            if lv - lu <= 1:
+                add_v_edge(cid, vid)
+            else:
+                prev = cid
+                for ml in range(lu + 1, lv):
+                    dummy_seq += 1
+                    did = f"__dummy_{dummy_seq}"
+                    nodes[did] = {"id": did, "code": f"{c.get('code', '')}~{ml}", "card": None, "is_dummy": True, "h": corridor_height}
+                    layer[did] = ml
+                    v_out[did] = []
+                    v_in[did] = []
+                    add_v_edge(prev, did)
+                    prev = did
+                add_v_edge(prev, vid)
+
+    layers: list[list[dict]] = [[] for _ in range(max_l + 1)]
+    for node in nodes.values():
+        layers[layer[node["id"]]].append(node)
+    layers[0].sort(key=lambda n: (-len(v_out[n["id"]]), n["code"]))
+    for l in range(1, max_l + 1):
+        layers[l].sort(key=lambda n: n["code"])
+
+    def order_map() -> dict[str, int]:
+        m: dict[str, int] = {}
+        for l_nodes in layers:
+            for idx, item in enumerate(l_nodes):
+                m[item["id"]] = idx
+        return m
+
+    for _ in range(4):
+        for l in range(1, max_l + 1):
+            pos = order_map()
+            scores: dict[str, float] = {}
+            for n in layers[l]:
+                nid = n["id"]
+                preds = [pid for pid in v_in[nid] if layer[pid] < l]
+                scores[nid] = (sum(pos[pid] for pid in preds) / len(preds)) if preds else -1.0
+            layers[l].sort(key=lambda item: (scores[item["id"]], item["code"]))
+        for l in range(max_l - 1, -1, -1):
+            pos = order_map()
+            scores = {}
+            for idx, n in enumerate(layers[l]):
+                nid = n["id"]
+                preds = [pid for pid in v_in[nid] if layer[pid] < l]
+                succs = [vid for vid in v_out[nid] if layer[vid] > l]
+                if l > 0 and not preds:
+                    target_idx = (sum(pos[vid] for vid in succs) / len(succs)) if succs else 0.0
+                    mid = (len(layers[l + 1]) - 1) / 2.0
+                    scores[nid] = -1.0 if target_idx <= mid else float(len(layers[l]) + 1)
+                elif succs:
+                    scores[nid] = sum(pos[vid] for vid in succs) / len(succs)
+                else:
+                    scores[nid] = float(idx)
+            layers[l].sort(key=lambda item: (scores[item["id"]], item["code"]))
+
+    pos_y: dict[str, float] = {}
+
+    def center_of(nid: str) -> float:
+        return pos_y.get(nid, 0.0) + nodes[nid]["h"] / 2.0
+
+    def pack_layer(l_nodes: list[dict], desired: dict[str, float]) -> None:
+        first_anchored = next((i for i, n in enumerate(l_nodes) if n["id"] in desired), -1)
+        if first_anchored > 0:
+            anchor = l_nodes[first_anchored]
+            top_cursor = desired[anchor["id"]] - anchor["h"] / 2.0
+            for i in range(first_anchored - 1, -1, -1):
+                n = l_nodes[i]
+                y = top_cursor - DAG_GAP_Y - n["h"]
+                pos_y[n["id"]] = y
+                top_cursor = y
+
+        has_placed = first_anchored > 0
+        cursor = (pos_y[l_nodes[first_anchored - 1]["id"]] + l_nodes[first_anchored - 1]["h"] + DAG_GAP_Y) if has_placed else 0.0
+        start_idx = first_anchored if first_anchored > 0 else 0
+
+        for i in range(start_idx, len(l_nodes)):
+            n = l_nodes[i]
+            nid = n["id"]
+            h = n["h"]
+            if nid in desired:
+                y = desired[nid] - h / 2.0
+                if has_placed and y < cursor:
+                    y = cursor
+            else:
+                y = cursor if has_placed else 0.0
+            pos_y[nid] = y
+            cursor = y + h + DAG_GAP_Y
+            has_placed = True
+
+    for l in range(max_l + 1):
+        desired: dict[str, float] = {}
+        if l > 0:
+            for n in layers[l]:
+                preds = [pid for pid in v_in[n["id"]] if layer[pid] < l and pid in pos_y]
+                if preds:
+                    desired[n["id"]] = sum(center_of(pid) for pid in preds) / len(preds)
+        pack_layer(layers[l], desired)
+
+    for l in range(max_l - 1, -1, -1):
+        desired = {}
+        for n in layers[l]:
+            nid = n["id"]
+            preds = [pid for pid in v_in[nid] if layer[pid] < l and pid in pos_y]
+            succs = [vid for vid in v_out[nid] if layer[vid] > l and vid in pos_y]
+            if l > 0 and not preds:
+                continue
+            if preds and succs:
+                p_avg = sum(center_of(pid) for pid in preds) / len(preds)
+                s_avg = sum(center_of(vid) for vid in succs) / len(succs)
+                desired[nid] = (p_avg + s_avg) / 2.0
+            elif succs:
+                desired[nid] = sum(center_of(vid) for vid in succs) / len(succs)
+            elif nid in pos_y:
+                desired[nid] = center_of(nid)
+        pack_layer(layers[l], desired)
+
+    for l in range(1, max_l + 1):
+        desired = {}
+        for n in layers[l]:
+            nid = n["id"]
+            preds = [pid for pid in v_in[nid] if layer[pid] < l and pid in pos_y]
+            succs = [vid for vid in v_out[nid] if layer[vid] > l and vid in pos_y]
+            if not preds:
+                continue
+            p_avg = sum(center_of(pid) for pid in preds) / len(preds)
+            if succs:
+                s_avg = sum(center_of(vid) for vid in succs) / len(succs)
+                desired[nid] = (p_avg + s_avg) / 2.0
+            else:
+                desired[nid] = p_avg
+        pack_layer(layers[l], desired)
+
+    min_y = min(pos_y.get(c["id"], 0.0) for c in comp_cards)
+    max_bottom = start_y
+    step_x = CARD_WIDTH + DAG_GAP_X
+    for l in range(max_l + 1):
+        x = snap(start_x + l * step_x)
+        prev_bottom = None
+        for n in layers[l]:
+            y = snap(start_y + (pos_y.get(n["id"], 0.0) - min_y))
+            if prev_bottom is not None and y < prev_bottom + DAG_GAP_Y:
+                y = snap(prev_bottom + DAG_GAP_Y)
+            prev_bottom = y + n["h"]
+            if not n["is_dummy"] and n["card"] is not None:
+                n["card"]["x"] = x
+                n["card"]["y"] = y
+                if prev_bottom > max_bottom:
+                    max_bottom = prev_bottom
+
+    return max_bottom, max_l + 1
+
+
+def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
+    cards = [c for c in board["cards"] if bool(c.get("archived")) == show_archived]
+    valid = {c["id"] for c in cards}
+    by_id = {c["id"]: c for c in cards}
+    edges = [e for e in dep_edges(board) if e.get("from") in valid and e.get("to") in valid and e.get("from") != e.get("to")]
+    has_loops = any(e.get("from") in valid and e.get("to") in valid for e in loop_edges(board))
+
+    undir: dict[str, set[str]] = {c["id"]: set() for c in cards}
+    for e in edges:
+        undir[e["from"]].add(e["to"])
+        undir[e["to"]].add(e["from"])
+
+    seen: set[str] = set()
+    connected: list[list[dict]] = []
+    isolated: list[dict] = []
+    for c in cards:
+        cid = c["id"]
+        if cid in seen:
+            continue
+        if not undir[cid]:
+            seen.add(cid)
+            isolated.append(c)
+            continue
+        comp: list[dict] = []
+        stack = [cid]
+        seen.add(cid)
+        while stack:
+            cur = stack.pop()
+            comp.append(by_id[cur])
+            for nxt in undir[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        connected.append(comp)
+
+    connected.sort(key=lambda comp: (-len(comp), min(c.get("code", "") for c in comp)))
+
+    cur_y = 72 if has_loops else 16
+    max_cols = 2
+    for comp in connected:
+        comp_ids = {c["id"] for c in comp}
+        comp_edges = [e for e in edges if e.get("from") in comp_ids and e.get("to") in comp_ids]
+        max_bottom, cols = layout_flow_component(comp, comp_edges, 16, cur_y)
+        max_cols = max(max_cols, cols)
+        cur_y = snap(max_bottom + COMPONENT_GAP_Y)
+
+    if isolated:
+        cols = max(1, min(max_cols, len(isolated)))
+        col_y = [cur_y] * cols
+        rank = {"doing": 0, "todo": 1, "done": 2}
+        step_x = CARD_WIDTH + GAP_X
+        for c in sorted(isolated, key=lambda item: (rank.get(item.get("status"), 1), item.get("code", ""))):
+            best = min(range(cols), key=lambda i: col_y[i])
+            c["x"] = snap(16 + best * step_x)
+            c["y"] = snap(col_y[best])
+            col_y[best] = c["y"] + estimate_height(c) + GAP_Y
+
+
+def cmd_arrange(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    show_archived = bool(getattr(args, "archived", False))
+    cards = [c for c in board["cards"] if bool(c.get("archived")) == show_archived]
+    if not cards:
+        print("No cards to arrange.")
+        return
+
+    mode = args.group_by
+    if mode == "auto":
+        valid_ids = {c["id"] for c in cards}
+        has_edges = any(e.get("from") in valid_ids and e.get("to") in valid_ids for e in board["edges"])
+        mode = "deps" if has_edges else "none"
+
+    step_x = CARD_WIDTH + GAP_X
+    if mode == "deps":
+        arrange_by_deps(board, show_archived=show_archived)
+    elif mode == "status":
+        groups = ["todo", "doing", "done"]
+        col_y = {g: 16 for g in groups}
+        for c in sorted(cards, key=lambda item: item.get("code", "")):
+            g = c.get("status") if c.get("status") in col_y else "todo"
+            col = groups.index(g)
+            c["x"] = snap(16 + col * step_x)
+            c["y"] = snap(col_y[g])
+            col_y[g] += estimate_height(c) + GAP_Y
+    elif mode == "type":
+        groups = list(VALID_TYPES)
+        col_y = {g: 16 for g in groups}
+        for c in sorted(cards, key=lambda item: item.get("code", "")):
+            g = c.get("type") if c.get("type") in col_y else "task"
+            col = groups.index(g)
+            c["x"] = snap(16 + col * step_x)
+            c["y"] = snap(col_y[g])
+            col_y[g] += estimate_height(c) + GAP_Y
+    else:
+        cols = max(1, args.cols)
+        col_y = [16] * cols
+        rank = {"doing": 0, "todo": 1, "done": 2}
+        for c in sorted(cards, key=lambda item: (rank.get(item.get("status"), 1), item.get("code", ""))):
+            best = min(range(cols), key=lambda i: col_y[i])
+            c["x"] = snap(16 + best * step_x)
+            c["y"] = snap(col_y[best])
+            col_y[best] += estimate_height(c) + GAP_Y
+
+    board["pan"] = {"x": 0, "y": 0}
+    save_board_and_cards(board, space)
+    print(f"Arranged {len(cards)} card(s) in {space.get('name')} (group-by={mode}).")
+
+
+def cmd_loop(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    gate = find_card(board, args.gate)
+    entry = find_card(board, args.entry)
+    if not gate or not entry:
+        raise SystemExit("Gate or entry card not found.")
+    if gate["id"] == entry["id"]:
+        raise SystemExit("Cannot loop a card directly onto itself.")
+    existing = next((e for e in board["edges"] if e.get("from") == gate["id"] and e.get("to") == entry["id"]), None)
+    if existing:
+        existing["kind"] = "loop"
+        existing.setdefault("loopId", next_loop_code(board))
+        if args.until is not None:
+            existing["until"] = args.until.strip()
+        if args.max is not None:
+            existing["maxIterations"] = max(1, int(args.max))
+        existing.setdefault("iteration", 1)
+        existing.setdefault("history", [])
+        edge = existing
+    else:
+        edge = {
+            "id": f"edge_{int(datetime.now(timezone.utc).timestamp() * 1000):x}_loop_{gate['code'].lower()}_{entry['code'].lower()}",
+            "from": gate["id"],
+            "to": entry["id"],
+            "kind": "loop",
+            "loopId": next_loop_code(board),
+            "until": (args.until or "").strip(),
+            "iteration": 1,
+            "maxIterations": max(1, int(args.max or DEFAULT_LOOP_MAX)),
+            "passed": False,
+            "history": [],
+        }
+        board["edges"].append(edge)
+    touched = compute_loop_nodes(board, edge)
+    save_board_and_cards(board, space, touched)
+    print(f"Loop {edge['loopId']}: #{gate['code']} ↺ #{entry['code']} (max={edge['maxIterations']}, until={edge.get('until')!r})")
+
+
+def cmd_loop_retry(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    gate = find_card(board, args.gate)
+    if not gate:
+        raise SystemExit(f"Gate card not found: {args.gate!r}")
+    matches = [e for e in loop_edges(board) if e.get("from") == gate["id"]]
+    if args.entry:
+        entry = find_card(board, args.entry)
+        if not entry:
+            raise SystemExit(f"Entry card not found: {args.entry!r}")
+        matches = [e for e in matches if e.get("to") == entry["id"]]
+    if not matches:
+        raise SystemExit(f"No loop edge starting from #{gate['code']}.")
+    edge = matches[0]
+    cur_iter = max(1, int(edge.get("iteration") or 1))
+    max_iter = max(1, int(edge.get("maxIterations") or DEFAULT_LOOP_MAX))
+    if cur_iter >= max_iter and not args.force:
+        raise SystemExit(f"Loop {edge.get('loopId')} already reached max_iterations ({cur_iter}/{max_iter}). Pass --force to override.")
+    next_iter = cur_iter + 1
+    now = now_iso()
+    edge["iteration"] = next_iter
+    edge["passed"] = False
+    edge.setdefault("history", []).append({
+        "iteration": cur_iter,
+        "nextIteration": next_iter,
+        "at": now,
+        "reason": (args.reason or "").strip(),
+    })
+    cycle_cards = compute_loop_nodes(board, edge)
+    for c in cycle_cards:
+        c["status"] = "todo"
+        c["updatedAt"] = now
+    save_board_and_cards(board, space, cycle_cards)
+    reopened = ", ".join(f"#{c['code']}" for c in cycle_cards)
+    print(f"Loop {edge.get('loopId')} -> iteration {next_iter}/{max_iter}. Reopened to todo: {reopened}")
+
+
+def cmd_loop_pass(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    gate = find_card(board, args.gate)
+    if not gate:
+        raise SystemExit(f"Gate card not found: {args.gate!r}")
+    matches = [e for e in loop_edges(board) if e.get("from") == gate["id"]]
+    if not matches:
+        raise SystemExit(f"No loop edge starting from #{gate['code']}.")
+    now = now_iso()
+    gate["status"] = "done"
+    gate["updatedAt"] = now
+    touched_by_id = {gate["id"]: gate}
+    for edge in matches:
+        edge["passed"] = True
+        for c in compute_loop_nodes(board, edge):
+            touched_by_id[c["id"]] = c
+    save_board_and_cards(board, space, list(touched_by_id.values()))
+    print(f"Loop passed at #{gate['code']} (status=done).")
+
+
+def cmd_attach_image(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    images = card.setdefault("images", [])
+    next_num = max((int(im.get("num") or 0) for im in images if isinstance(im, dict)), default=0) + 1
+    helper = APP_HOME / "mods" / "canvas" / "canvas_images.py"
+    proc = subprocess.run(
+        [
+            "python3",
+            str(helper),
+            "attach",
+            "--app-home",
+            str(APP_HOME),
+            "--space-slug",
+            board["spaceSlug"],
+            "--space-folder",
+            space.get("folder") or "",
+            "--prefix",
+            card["code"].lower(),
+            "--num",
+            str(next_num),
+            *args.paths,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    res = json.loads((proc.stdout or "{}").strip() or "{}")
+    attached = res.get("images") or []
+    if not attached:
+        errs = "; ".join(res.get("errors") or ["No valid image attached."])
+        raise SystemExit(errs)
+    images.extend(attached)
+    if args.mention:
+        tags = " ".join(f"[imagem {im['num']}]" for im in attached)
+        cur = (card.get("body") or "").rstrip()
+        card["body"] = f"{cur}\n{tags}".strip() if cur else tags
+    card["updatedAt"] = now_iso()
+    save_board_and_cards(board, space, [card])
+    for im in attached:
+        print(f"Attached [imagem {im['num']}] -> {im['relPath']} ({im['absPath']})")
+
+
+def cmd_archive(args: argparse.Namespace, archived: bool = True) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    now = now_iso()
+    touched = []
+    for code in args.codes:
+        card = find_card(board, code)
+        if not card:
+            raise SystemExit(f"Card not found: {code!r}")
+        card["archived"] = archived
+        card["archivedAt"] = now if archived else None
+        card["updatedAt"] = now
+        touched.append(card)
+    save_board_and_cards(board, space, touched)
+    verb = "Archived" if archived else "Restored"
+    codes_str = ", ".join(f"#{c['code']}" for c in touched)
+    print(f"{verb} {len(touched)} card(s): {codes_str} in {space.get('name')}")
+
+
+def cmd_delete(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    board["cards"] = [c for c in board["cards"] if c.get("id") != card.get("id")]
+    touched_ids = set()
+    kept_edges = []
+    for e in board["edges"]:
+        if e.get("from") == card["id"]:
+            touched_ids.add(e.get("to"))
+        elif e.get("to") == card["id"]:
+            touched_ids.add(e.get("from"))
+        else:
+            kept_edges.append(e)
+    board["edges"] = kept_edges
+    md = card_md_path(board, card)
+    try:
+        md.unlink()
+    except FileNotFoundError:
+        pass
+    touched = [c for c in board["cards"] if c["id"] in touched_ids]
+    save_board_and_cards(board, space, touched)
+    print(f"Deleted #{card['code']} from {space.get('name')}")
+
+
+def cmd_ref(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    print(format_ref(board, card))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="herdr-canvas", description="Manage Herdr Canvas cards and dependencies per space.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("spaces", help="List available Herdr spaces")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_spaces)
+
+    ls = sub.add_parser("list", help="List cards and dependencies in a space")
+    ls.add_argument("--space", help="Space id or name (default: auto-detect)")
+    ls.add_argument("--status", choices=VALID_STATUSES)
+    ls.add_argument("--type", choices=VALID_TYPES)
+    ls.add_argument("--archived", action="store_true", help="Show only archived cards")
+    ls.add_argument("--all", action="store_true", help="Include both active and archived cards")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(func=cmd_list)
+
+    add = sub.add_parser("add", help="Create a new card on the space canvas")
+    add.add_argument("--title", required=True, help="Card title")
+    add.add_argument("--type", choices=VALID_TYPES, default="task")
+    add.add_argument("--status", choices=VALID_STATUSES, default="todo")
+    add.add_argument("--priority", choices=VALID_PRIORITIES, default="med")
+    add.add_argument("--body", default="", help="Markdown description / checklist")
+    add.add_argument("--space", help="Space id or name (default: auto-detect)")
+    add.add_argument("--after", action="append", help="Connect prerequisite card(s) -> new card (repeatable, e.g. --after C-01)")
+    add.add_argument("--x", type=int, help="Explicit X coordinate (snapped to 8px)")
+    add.add_argument("--y", type=int, help="Explicit Y coordinate (snapped to 8px)")
+    add.add_argument("--near", help="Place near an existing card code (e.g. C-01)")
+    add.add_argument("--side", choices=("below", "right"), default="below")
+    add.add_argument("--column", type=int, help="Stack at bottom of 0-based column N")
+    add.add_argument("--cols", type=int, default=2, help="Column count for default auto-placement")
+    add.add_argument("--json", action="store_true")
+    add.set_defaults(func=cmd_add)
+
+    upd = sub.add_parser("update", help="Update an existing card")
+    upd.add_argument("code", help="Card code (e.g. C-01)")
+    upd.add_argument("--space", help="Space id or name")
+    upd.add_argument("--title")
+    upd.add_argument("--type", choices=VALID_TYPES)
+    upd.add_argument("--status", choices=VALID_STATUSES)
+    upd.add_argument("--priority", choices=VALID_PRIORITIES)
+    upd.add_argument("--body", help="Replace full description")
+    upd.add_argument("--append", help="Append line(s) to description")
+    upd.add_argument("--check", action="append", help="Mark first matching checklist item done")
+    upd.add_argument("--uncheck", action="append", help="Mark first matching checklist item undone")
+    upd.add_argument("--x", type=int)
+    upd.add_argument("--y", type=int)
+    upd.add_argument("--json", action="store_true")
+    upd.set_defaults(func=cmd_update)
+
+    cn = sub.add_parser("connect", help="Connect directed dependency: <from> -> <to>")
+    cn.add_argument("src", help="Prerequisite card code (e.g. C-01)")
+    cn.add_argument("dst", help="Dependent card code (e.g. C-02)")
+    cn.add_argument("--space")
+    cn.set_defaults(func=cmd_connect)
+
+    dc = sub.add_parser("disconnect", help="Remove directed dependency edge(s)")
+    dc.add_argument("src", help="Source card code (or card code with --all)")
+    dc.add_argument("dst", nargs="?", help="Target card code")
+    dc.add_argument("--all", action="store_true", help="Remove all edges touching <src>")
+    dc.add_argument("--space")
+    dc.set_defaults(func=cmd_disconnect)
+
+    lp = sub.add_parser("loop", help="Create or update a cyclic loop back-edge: <gate> ↺ <entry>")
+    lp.add_argument("gate", help="Gate card code where exit condition is evaluated (e.g. C-08)")
+    lp.add_argument("entry", help="Entry card code where the cycle restarts on failure (e.g. C-06)")
+    lp.add_argument("--until", help="Exit condition required to leave the loop")
+    lp.add_argument("--max", type=int, default=DEFAULT_LOOP_MAX, help="Max iterations before stopping (default: 5)")
+    lp.add_argument("--space")
+    lp.set_defaults(func=cmd_loop)
+
+    lpr = sub.add_parser("loop-retry", help="Advance loop iteration, log reason, and reopen cycle cards to todo")
+    lpr.add_argument("gate", help="Gate card code (e.g. C-08)")
+    lpr.add_argument("--entry", help="Specific entry card code if gate has multiple loops")
+    lpr.add_argument("--reason", default="", help="Short failure reason recorded in the loop log")
+    lpr.add_argument("--force", action="store_true", help="Allow exceeding max_iterations")
+    lpr.add_argument("--space")
+    lpr.set_defaults(func=cmd_loop_retry)
+
+    lpp = sub.add_parser("loop-pass", help="Mark gate done and satisfy the loop")
+    lpp.add_argument("gate", help="Gate card code (e.g. C-08)")
+    lpp.add_argument("--space")
+    lpp.set_defaults(func=cmd_loop_pass)
+
+    mv = sub.add_parser("move", help="Move a card to explicit coordinates")
+    mv.add_argument("code")
+    mv.add_argument("--x", type=int, required=True)
+    mv.add_argument("--y", type=int, required=True)
+    mv.add_argument("--space")
+    mv.set_defaults(func=cmd_move)
+
+    arr = sub.add_parser("arrange", help="Auto-arrange cards cleanly on the canvas")
+    arr.add_argument("--space")
+    arr.add_argument("--cols", type=int, default=2)
+    arr.add_argument("--group-by", choices=("auto", "deps", "status", "type", "none"), default="auto")
+    arr.add_argument("--archived", action="store_true", help="Arrange archived cards instead of active cards")
+    arr.set_defaults(func=cmd_arrange)
+
+    att = sub.add_parser("attach-image", help="Attach image file(s) alongside the space's canvas cards")
+    att.add_argument("code", help="Card code (e.g. C-01)")
+    att.add_argument("paths", nargs="+", help="Image file path(s) to copy into ~/.config/herdr-app/data/canvas/cards/<space>/refs/")
+    att.add_argument("--mention", action="store_true", help="Append [imagem N] tag(s) to the card body")
+    att.add_argument("--space")
+    att.set_defaults(func=cmd_attach_image)
+
+    arc = sub.add_parser("archive", help="Archive one or more cards")
+    arc.add_argument("codes", nargs="+", help="Card code(s) to archive (e.g. C-01 C-02)")
+    arc.add_argument("--space")
+    arc.set_defaults(func=lambda a: cmd_archive(a, archived=True))
+
+    unarc = sub.add_parser("unarchive", help="Restore one or more archived cards")
+    unarc.add_argument("codes", nargs="+", help="Card code(s) to restore (e.g. C-01 C-02)")
+    unarc.add_argument("--space")
+    unarc.set_defaults(func=lambda a: cmd_archive(a, archived=False))
+
+    rm = sub.add_parser("delete", help="Delete a card and prune its edges")
+    rm.add_argument("code")
+    rm.add_argument("--space")
+    rm.set_defaults(func=cmd_delete)
+
+    rf = sub.add_parser("ref", help="Print the canonical card reference string")
+    rf.add_argument("code")
+    rf.add_argument("--space")
+    rf.set_defaults(func=cmd_ref)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

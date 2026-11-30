@@ -1,0 +1,81 @@
+# Herdr Canvas
+
+Painel espacial 2D de tarefas, fluxos de dependência e loops cíclicos para o **Herdr**, integrado com CLI (`herdr-canvas`) e skill pronta para agentes de IA (Claude Code, Codex, Antigravity/Gemini).
+
+## Recursos
+
+- **Cards espaciais por Space**: tipos `Idea`, `Feature`, `Fix`, `Task` e `Check` (gate de qualidade), status (`Todo` / `Doing` / `Done`), prioridade e checklists (`- [ ]`).
+- **Auto-Flow direcional**: organiza grafos de dependência da esquerda para a direita com minimização de cruzamentos e reserva automática de corredores para setas longas.
+- **Loops cíclicos (`gate ↺ entry`)**: feche um ciclo arrastando `○→` de um card posterior para um anterior — arco superior com gradiente de cor, condição de saída (`until`), limite de iterações (`max_iterations`, padrão `5`), histórico de rodadas no `.md` e comandos `loop` / `loop-retry` / `loop-pass`.
+- **Zoom & Fit-to-View**: `Ctrl+Scroll`, pinça, controles flutuantes (`−`, `100%`, `+`, `Fit`) e atalhos `+`, `-`, `0`, `F`.
+- **Multi-seleção & Arquivamento**: `Shift+clique` para selecionar vários cards, mover em grupo, arquivar/restaurar ou remover; filtro dedicado **`Arquivados`**.
+- **Imagens com `Ctrl+V`**: cole screenshots direto na descrição para inserir `[imagem N]` com preview abaixo, salvando tudo localmente em `~/.config/herdr-app/data/canvas/cards/<space>/refs/` (sem sujar o repositório do projeto).
+- **Bridge direta para terminais/agentes**: arraste um card (botão direito) ou o botão **`Skill`** para qualquer terminal do Herdr para colar a referência automaticamente.
+
+## Instalação (1 comando)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mateusfl/herdr-canvas/main/install.sh | bash
+```
+
+Ou clonando localmente:
+
+```bash
+git clone https://github.com/mateusfl/herdr-canvas.git
+cd herdr-canvas
+./install.sh
+```
+
+> **Modo desenvolvimento (`--link`)**: usa symlinks direto para o checkout do repositório, mantendo edições sempre rastreadas no git:
+> ```bash
+> ./install.sh --link
+> ```
+
+### O que o instalador faz
+
+1. Instala o mod em `~/.config/herdr-app/mods/canvas/`.
+2. Instala a skill e a CLI em `~/.agents/skills/herdr-canvas/` e cria o comando `~/.local/bin/herdr-canvas`.
+3. Registra o symlink da skill em `~/.claude/skills/`, `~/.codex/skills/` e `~/.gemini/skills/` (para os agentes que você tiver instalados).
+4. Cria um layout clonado não-destrutivo (`main-canvas`) com o botão **Canvas** na barra superior e destaque de drop nos cabeçalhos dos painéis — sem alterar arquivos shipados do Herdr.
+5. Executa `herdr-app check` para validar o carregamento.
+
+### Requisitos
+
+- **Herdr** instalado (`~/.config/herdr-app`)
+- **Python 3.10+**
+- Opcional (para `Ctrl+V` de imagens): `wl-paste` (Wayland), `xclip` (X11) ou macOS nativo (`osascript` / `pngpaste`).
+
+## Atalhos no Canvas
+
+| Ação | Atalho |
+|---|---|
+| Criar card | Duplo clique no fundo ou `+ Card` |
+| Editar card | Duplo clique no card |
+| Menu de contexto | Clique rápido com botão direito no card |
+| Enviar referência p/ terminal | Arrastar card com botão direito até o terminal |
+| Multi-seleção | `Shift + clique` (`Ctrl+A` seleciona todos, `Esc` limpa) |
+| Conectar dependência / loop | Arrastar `○→` até outro card |
+| Zoom | `Ctrl + Scroll`, pinça, `+`, `-`, `0` (100%) e `F` (Fit) |
+| Colar imagem na descrição | `Ctrl + V` (ou `Ctrl + Shift + V`) dentro do editor |
+
+## CLI (`herdr-canvas`)
+
+```bash
+herdr-canvas spaces
+herdr-canvas list
+herdr-canvas add --type feature --title "Implementar endpoint" --body "- [ ] Rota\n- [ ] Testes"
+herdr-canvas add --type check --after C-01 --title "Validar E2E"
+herdr-canvas loop C-02 C-01 --until "Testes E2E e lint verdes" --max 5
+herdr-canvas loop-retry C-02 --reason "Falhou teste de contrato"
+herdr-canvas loop-pass C-02
+herdr-canvas arrange
+herdr-canvas archive C-01 C-02
+```
+
+## Desinstalar
+
+```bash
+./uninstall.sh
+```
+
+Os dados dos seus boards e cards ficam preservados em `~/.config/herdr-app/data/canvas/`.
