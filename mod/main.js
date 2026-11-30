@@ -20,6 +20,9 @@ import {
   getBoardGraphIndex,
   getFullscreenOverlayId,
   setFullscreenOverlayId,
+  pushBoardHistory,
+  undoBoard,
+  redoBoard,
   boardEdges,
   isLoopEdge,
   loopEdges,
@@ -747,6 +750,35 @@ export default class Canvas extends View {
     cx.notify();
   }
 
+  commitCardDrag(board, space, origPositions, cx) {
+    if (!board || !space || !origPositions?.size) return;
+    let changed = false;
+    for (const [cid, orig] of origPositions.entries()) {
+      const card = board.cards.find((c) => c.id === cid);
+      if (!card) continue;
+      const sx = snapGrid(card.x);
+      const sy = snapGrid(card.y);
+      if (sx !== orig.x || sy !== orig.y) changed = true;
+    }
+    if (changed) {
+      const preDragCards = board.cards.map((c) => {
+        const orig = origPositions.get(c.id);
+        return orig ? { ...c, x: orig.x, y: orig.y } : c;
+      });
+      pushBoardHistory(board, preDragCards);
+    }
+    for (const cid of origPositions.keys()) {
+      const card = board.cards.find((c) => c.id === cid);
+      if (card) {
+        card.x = snapGrid(card.x);
+        card.y = snapGrid(card.y);
+      }
+    }
+    cx.spawn(async () => {
+      await saveBoard(board, space);
+    });
+  }
+
   runAutoFlow(space, board, visibleCards, cx) {
     if (!space || !board) return;
     const showArchived = Boolean(this.viewArchived);
@@ -1160,6 +1192,7 @@ export default class Canvas extends View {
                 if (board.autoFlow) {
                   await autoArrangeBoard(space, this.stageSize.width || 368, this.cardWorldHeights, {
                     archived: this.viewArchived,
+                    recordHistory: false,
                   });
                 }
                 cx.notify();
@@ -1252,7 +1285,7 @@ export default class Canvas extends View {
     cx.spawn(async (cx) => {
       const edge = await connectCards(space, fromId, toId, willBeLoop ? { kind: "loop" } : {});
       if (board.autoFlow && !willBeLoop) {
-        await autoFlowComponent(space, fromId, this.cardWorldHeights);
+        await autoFlowComponent(space, fromId, this.cardWorldHeights, { recordHistory: false });
       }
       if (willBeLoop && edge) {
         this.openLoopEditor(space, edge);
@@ -1742,9 +1775,10 @@ export default class Canvas extends View {
                 .on_click((_e, cx) => {
                   cx.stop_propagation();
                   const next = nextStatus(card.status);
+                  pushBoardHistory(board);
                   card.status = next;
                   cx.spawn(async () => {
-                    await updateCard(space, card.id, { status: next });
+                    await updateCard(space, card.id, { status: next }, { recordHistory: false });
                   });
                   cx.notify();
                 })
@@ -2146,25 +2180,37 @@ export default class Canvas extends View {
       .text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.selectBox) {
+        const key = String(e.key ?? "").toLowerCase();
+        const mod = Boolean(e.modifiers?.control || e.modifiers?.platform);
+        if (key === "escape" && this.selectBox) {
           this.selectedIds = new Set(this.selectBox.baseSelection);
           this.selectBox = null;
           cx.stop_propagation();
           this.flushInteractiveNotify(cx);
-        } else if (e.key === "escape" && (this.connectFromId || this.connectDrag)) {
+        } else if (key === "escape" && (this.connectFromId || this.connectDrag)) {
           this.connectFromId = null;
           this.connectDrag = null;
           this.hoveredCardId = null;
           cx.stop_propagation();
           cx.notify();
-        } else if (e.key === "escape" && this.selectedIds.size > 0) {
+        } else if (key === "escape" && this.selectedIds.size > 0) {
           this.selectedIds.clear();
           cx.stop_propagation();
           cx.notify();
-        } else if (e.key === "escape" && this.isFullscreen) {
+        } else if (key === "escape" && this.isFullscreen) {
           cx.stop_propagation();
           this.toggleFullscreen(cx);
-        } else if (e.key === "a" && (e.modifiers?.control || e.modifiers?.platform) && visibleCards.length > 0) {
+        } else if (board && space && mod && key === "z" && !e.modifiers?.shift) {
+          cx.stop_propagation();
+          cx.spawn(async (cx) => {
+            if (await undoBoard(space)) cx.notify();
+          });
+        } else if (board && space && mod && ((key === "z" && e.modifiers?.shift) || key === "y")) {
+          cx.stop_propagation();
+          cx.spawn(async (cx) => {
+            if (await redoBoard(space)) cx.notify();
+          });
+        } else if (key === "a" && mod && visibleCards.length > 0) {
           this.selectedIds = new Set(visibleCards.map((c) => c.id));
           cx.stop_propagation();
           cx.notify();
@@ -2177,7 +2223,7 @@ export default class Canvas extends View {
         } else if (board && space && e.key === "0") {
           cx.stop_propagation();
           this.zoomToSelectionOrReset(board, space, cx);
-        } else if (board && space && e.key === "f" && !e.modifiers?.control && !e.modifiers?.platform) {
+        } else if (board && space && key === "f" && !mod) {
           cx.stop_propagation();
           this.fitBoardToView(board, space, visibleCards, cx);
         }
@@ -2275,17 +2321,10 @@ export default class Canvas extends View {
         // 2. Left-button card reposition drag (single or multi-selected group)
         if (this.cardDrag && board) {
           if (e.pressed_button !== "left") {
-            if (this.cardDrag.moved) {
-              for (const id of this.cardDrag.origPositions.keys()) {
-                const card = board.cards.find((c) => c.id === id);
-                if (card) {
-                  card.x = snapGrid(card.x);
-                  card.y = snapGrid(card.y);
-                }
-              }
-              cx.spawn(async () => { await saveBoard(board, space); });
-            }
+            const origPositions = this.cardDrag.origPositions;
+            const moved = this.cardDrag.moved;
             this.cardDrag = null;
+            if (moved) this.commitCardDrag(board, space, origPositions, cx);
             this.flushInteractiveNotify(cx);
             return;
           }
@@ -2432,14 +2471,7 @@ export default class Canvas extends View {
           const collapseOnNoMove = this.cardDrag.collapseOnNoMove;
           this.cardDrag = null;
           if (moved) {
-            for (const cid of origPositions.keys()) {
-              const card = board.cards.find((c) => c.id === cid);
-              if (card) {
-                card.x = snapGrid(card.x);
-                card.y = snapGrid(card.y);
-              }
-            }
-            cx.spawn(async () => { await saveBoard(board, space); });
+            this.commitCardDrag(board, space, origPositions, cx);
           } else if (collapseOnNoMove) {
             this.selectedIds = new Set([id]);
           }

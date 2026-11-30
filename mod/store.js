@@ -117,9 +117,117 @@ function storeState() {
     lastSelfBoardWrite: new Map(),
     waiters: new Set(),
     actions: [],
+    history: new Map(),
     fullscreenOverlayId: null,
     rev: 0,
   });
+}
+
+const MAX_BOARD_HISTORY = 40;
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function historyStackFor(spaceId) {
+  const st = storeState();
+  st.history ??= new Map();
+  let entry = st.history.get(spaceId);
+  if (!entry) {
+    entry = { undo: [], redo: [] };
+    st.history.set(spaceId, entry);
+  }
+  return entry;
+}
+
+function makeBoardSnapshot(board, cardsOverride = null) {
+  return {
+    cards: cloneJson(cardsOverride ?? board.cards ?? []),
+    edges: cloneJson(boardEdges(board)),
+    nextNum: Number(board.nextNum) || 1,
+  };
+}
+
+export function pushBoardHistory(board, cardsOverride = null) {
+  if (!board?.spaceId || checking()) return;
+  const stack = historyStackFor(board.spaceId);
+  stack.undo.push(makeBoardSnapshot(board, cardsOverride));
+  if (stack.undo.length > MAX_BOARD_HISTORY) {
+    stack.undo.splice(0, stack.undo.length - MAX_BOARD_HISTORY);
+  }
+  stack.redo = [];
+}
+
+function cardMarkdownFingerprint(card) {
+  return JSON.stringify([
+    card.code,
+    card.type,
+    card.status,
+    card.priority,
+    Boolean(card.archived),
+    card.title,
+    card.body,
+    card.images ?? [],
+  ]);
+}
+
+async function applyBoardSnapshot(board, space, snapshot) {
+  const prevCards = board.cards ?? [];
+  const prevEdges = boardEdges(board);
+  const prevById = new Map(prevCards.map((c) => [c.id, c]));
+  const prevEdgesJson = JSON.stringify(prevEdges);
+  const nextCards = cloneJson(snapshot.cards ?? []);
+  const nextEdges = cloneJson(snapshot.edges ?? []);
+  const nextById = new Map(nextCards.map((c) => [c.id, c]));
+  const edgesChanged = JSON.stringify(nextEdges) !== prevEdgesJson;
+
+  board.cards = nextCards;
+  board.edges = nextEdges;
+  board.nextNum = Math.max(Number(board.nextNum) || 1, Number(snapshot.nextNum) || 1);
+  wakeStoreListeners();
+
+  const removed = prevCards.filter((c) => !nextById.has(c.id));
+  const toSync = [];
+  for (const c of nextCards) {
+    const old = prevById.get(c.id);
+    if (!old || edgesChanged || cardMarkdownFingerprint(old) !== cardMarkdownFingerprint(c)) {
+      toSync.push(c);
+    }
+  }
+
+  await Promise.all([
+    saveBoard(board, space),
+    ...removed.map((c) => removeCardMarkdown(board, c)),
+    ...toSync.map((c) => syncCardMarkdown(board, c, space)),
+  ]);
+}
+
+export async function undoBoard(space) {
+  const board = getCachedBoard(space);
+  if (!board || !space?.id || checking()) return false;
+  const stack = historyStackFor(space.id);
+  if (!stack.undo.length) return false;
+  const prevSnap = stack.undo.pop();
+  stack.redo.push(makeBoardSnapshot(board));
+  if (stack.redo.length > MAX_BOARD_HISTORY) {
+    stack.redo.splice(0, stack.redo.length - MAX_BOARD_HISTORY);
+  }
+  await applyBoardSnapshot(board, space, prevSnap);
+  return true;
+}
+
+export async function redoBoard(space) {
+  const board = getCachedBoard(space);
+  if (!board || !space?.id || checking()) return false;
+  const stack = historyStackFor(space.id);
+  if (!stack.redo.length) return false;
+  const nextSnap = stack.redo.pop();
+  stack.undo.push(makeBoardSnapshot(board));
+  if (stack.undo.length > MAX_BOARD_HISTORY) {
+    stack.undo.splice(0, stack.undo.length - MAX_BOARD_HISTORY);
+  }
+  await applyBoardSnapshot(board, space, nextSnap);
+  return true;
 }
 
 export function getFullscreenOverlayId() {
@@ -969,6 +1077,7 @@ export function findFreeSpot(board, viewportWidth = 360, newHeight = 168) {
 export async function createCard(space, fields, viewportWidth = 360) {
   const board = getCachedBoard(space);
   if (!board) return null;
+  pushBoardHistory(board);
   const estHeight = estimateCardHeight({ title: fields.title, body: fields.body });
   const spot =
     typeof fields.x === "number" && typeof fields.y === "number"
@@ -1000,10 +1109,11 @@ export async function createCard(space, fields, viewportWidth = 360) {
   return card;
 }
 
-export async function updateCard(space, cardId, patch) {
+export async function updateCard(space, cardId, patch, options = {}) {
   const board = getCachedBoard(space);
   const card = board?.cards.find((c) => c.id === cardId);
   if (!board || !card) return null;
+  if (options?.recordHistory !== false) pushBoardHistory(board);
   Object.assign(card, patch, { updatedAt: new Date().toISOString() });
   wakeStoreListeners();
   await Promise.all([saveBoard(board, space), syncCardMarkdown(board, card, space)]);
@@ -1025,6 +1135,7 @@ export async function deleteCards(space, cardIds) {
     else kept.push(c);
   }
   if (!removed.length) return 0;
+  pushBoardHistory(board);
   board.cards = kept;
   const edges = boardEdges(board);
   const touchedIds = new Set();
@@ -1066,12 +1177,15 @@ export async function archiveCards(space, cardIds, archived = true) {
   for (const c of board.cards) {
     if (!idSet.has(c.id)) continue;
     if (Boolean(c.archived) === Boolean(archived)) continue;
-    c.archived = Boolean(archived);
-    c.archivedAt = c.archived ? now : null;
-    c.updatedAt = now;
     changed.push(c);
   }
   if (!changed.length) return 0;
+  pushBoardHistory(board);
+  for (const c of changed) {
+    c.archived = Boolean(archived);
+    c.archivedAt = c.archived ? now : null;
+    c.updatedAt = now;
+  }
   wakeStoreListeners();
   await Promise.all([
     saveBoard(board, space),
@@ -1090,6 +1204,7 @@ export async function connectCards(space, fromId, toId, options = {}) {
   const existing = edges.find((e) => e.from === fromId && e.to === toId);
   if (existing) return existing;
 
+  pushBoardHistory(board);
   const isLoop = options.kind === "loop" || (options.kind !== "dep" && hasDepPath(board, toId, fromId));
   const edge = isLoop
     ? {
@@ -1123,6 +1238,7 @@ export async function updateLoopEdge(space, edgeId, patch) {
   const board = getCachedBoard(space);
   const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
   if (!board || !edge || !isLoopEdge(edge)) return null;
+  pushBoardHistory(board);
   if (patch.until !== undefined) edge.until = String(patch.until ?? "").trim();
   if (patch.maxIterations !== undefined) {
     edge.maxIterations = Math.max(1, Number(patch.maxIterations) || DEFAULT_LOOP_MAX);
@@ -1146,6 +1262,7 @@ export async function retryLoop(space, edgeId, reason = "") {
   const board = getCachedBoard(space);
   const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
   if (!board || !edge || !isLoopEdge(edge)) return null;
+  pushBoardHistory(board);
   const prevIter = Math.max(1, Number(edge.iteration) || 1);
   const maxIterations = Math.max(1, Number(edge.maxIterations) || DEFAULT_LOOP_MAX);
   const nextIter = prevIter + 1;
@@ -1181,6 +1298,7 @@ export async function passLoop(space, edgeId) {
   const board = getCachedBoard(space);
   const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
   if (!board || !edge || !isLoopEdge(edge)) return null;
+  pushBoardHistory(board);
   const now = new Date().toISOString();
   edge.passed = true;
   const gateCard = board.cards.find((c) => c.id === edge.from);
@@ -1203,6 +1321,7 @@ export async function disconnectEdge(space, edgeId) {
   const edges = boardEdges(board);
   const idx = edges.findIndex((e) => e.id === edgeId);
   if (idx < 0) return false;
+  pushBoardHistory(board);
   const removed = edges[idx];
   const touched = isLoopEdge(removed)
     ? computeLoopNodes(board, removed)
@@ -1236,6 +1355,7 @@ export async function clearCardEdges(space, cardId) {
     }
   }
   if (!removedCount) return 0;
+  pushBoardHistory(board);
   board.edges = kept;
   wakeStoreListeners();
   const touchedCards = board.cards.filter((c) => touchedIds.has(c.id));
@@ -1644,7 +1764,7 @@ function connectedComponents(cards, liveEdges) {
   return { connected, isolated };
 }
 
-export async function autoFlowComponent(space, cardId, measuredHeights = null) {
+export async function autoFlowComponent(space, cardId, measuredHeights = null, options = {}) {
   const board = getCachedBoard(space);
   if (!board || !board.cards.length) return false;
   const anchor = board.cards.find((c) => c.id === cardId);
@@ -1659,6 +1779,7 @@ export async function autoFlowComponent(space, cardId, measuredHeights = null) {
   const comp = connected.find((list) => list.some((c) => c.id === cardId));
   if (!comp || comp.length < 2) return false;
 
+  if (options?.recordHistory !== false) pushBoardHistory(board);
   const heightOf = (c) => measuredHeights?.get(c.id) ?? estimateCardHeight(c);
   const compIds = new Set(comp.map((c) => c.id));
   const compEdges = liveDepEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
@@ -1675,6 +1796,7 @@ export async function autoArrangeBoard(space, viewportWidth = 360, measuredHeigh
   const showArchived = Boolean(options?.archived);
   const targetCards = board.cards.filter((c) => Boolean(c.archived) === showArchived);
   if (!targetCards.length) return;
+  if (options?.recordHistory !== false) pushBoardHistory(board);
   const heightOf = (c) => measuredHeights?.get(c.id) ?? estimateCardHeight(c);
   const validIds = new Set(targetCards.map((c) => c.id));
   const liveDepEdges = depEdges(board).filter(
