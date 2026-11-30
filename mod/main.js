@@ -1,6 +1,6 @@
 // Space Canvas panel: spatial 2D card board per space with right-drag-to-terminal references.
 import * as fs from "fs/promises";
-import { View, div, svg, PathBuilder } from "gpui-kit";
+import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, theme, settings, props, openOverlay, watchFolder, notify, checking } from "herdr";
 import {
@@ -17,13 +17,11 @@ import {
   getDragState,
   clearDragState,
   getCachedBoard,
+  getBoardGraphIndex,
   boardEdges,
   isLoopEdge,
   loopEdges,
   hasDepPath,
-  computeLoopNodes,
-  computeCardLoops,
-  blockingCards,
   loadBoard,
   saveBoard,
   reloadBoardIfExternalChange,
@@ -37,7 +35,6 @@ import {
   estimateCardHeight,
   boardsDir,
   cardDirForBoard,
-  checklistProgress,
   formatCardReference,
   formatSkillReference,
   syncCardMarkdown,
@@ -132,6 +129,8 @@ export default class Canvas extends View {
     this.hoveredCardId = null;
     this.hoveredEdgeId = null;
     this.panSaveTimer = null;
+    this.lastDragNotifyAt = 0;
+    this.pendingDragNotifyTimer = null;
     this.mdWatch = null;
     this.boardsWatch = null;
     this.alive = true;
@@ -146,10 +145,42 @@ export default class Canvas extends View {
 
   close() {
     this.alive = false;
+    this.panSaveTimer?.cancel?.();
+    this.panSaveTimer = null;
+    this.pendingDragNotifyTimer?.cancel?.();
+    this.pendingDragNotifyTimer = null;
     this.stopWatch();
     this.stopBoardsWatch();
     this.titleInput?.release();
     this.bodyInput?.release();
+  }
+
+  requestInteractiveNotify(cx, intervalMs = 16) {
+    const now = Date.now();
+    const elapsed = now - this.lastDragNotifyAt;
+    if (elapsed >= intervalMs) {
+      this.pendingDragNotifyTimer?.cancel?.();
+      this.pendingDragNotifyTimer = null;
+      this.lastDragNotifyAt = now;
+      cx.notify();
+      return;
+    }
+    if (!this.pendingDragNotifyTimer) {
+      const wait = Math.max(4, intervalMs - elapsed);
+      this.pendingDragNotifyTimer = cx.timer.after(wait, (cx) => {
+        this.pendingDragNotifyTimer = null;
+        if (!this.alive) return;
+        this.lastDragNotifyAt = Date.now();
+        cx.notify();
+      });
+    }
+  }
+
+  flushInteractiveNotify(cx) {
+    this.pendingDragNotifyTimer?.cancel?.();
+    this.pendingDragNotifyTimer = null;
+    this.lastDragNotifyAt = Date.now();
+    cx.notify();
   }
 
   startStoreListener(cx) {
@@ -262,10 +293,12 @@ export default class Canvas extends View {
 
   schedulePanSave(board, space, cx) {
     if (checking()) return;
+    this.panSaveTimer?.cancel?.();
     const stamp = Date.now();
     this.lastPanAt = stamp;
-    cx.timer.after(350, (cx) => {
-      if (this.lastPanAt !== stamp) return;
+    this.panSaveTimer = cx.timer.after(350, (cx) => {
+      this.panSaveTimer = null;
+      if (!this.alive || this.lastPanAt !== stamp) return;
       cx.spawn(async () => {
         await saveBoard(board, space);
       });
@@ -316,21 +349,61 @@ export default class Canvas extends View {
     return clampZoom(board?.zoom ?? 1);
   }
 
-  cardWorldHeight(card) {
-    return this.cardWorldHeights.get(card.id) ?? estimateCardHeight(card);
+  cardWorldHeight(card, graphIndex = null) {
+    return (
+      this.cardWorldHeights.get(card.id) ??
+      graphIndex?.estHeightByCardId?.get(card.id) ??
+      estimateCardHeight(card)
+    );
   }
 
-  cardScreenHeight(card, cz) {
-    return this.cardScreenHeights.get(card.id) ?? Math.round(this.cardWorldHeight(card) * cz);
+  cardScreenHeight(card, cz, graphIndex = null) {
+    if (cz < 0.68) {
+      return Math.max(20, Math.round(this.cardWorldHeight(card, graphIndex) * cz));
+    }
+    return this.cardScreenHeights.get(card.id) ?? Math.round(this.cardWorldHeight(card, graphIndex) * cz);
   }
 
-  cardRect(card, board) {
+  zoomToSelectionOrReset(board, space, cx) {
+    if (!board || !space) return;
+    const selected = [...this.selectedIds]
+      .map((id) => board.cards.find((c) => c.id === id))
+      .filter(Boolean);
+    if (selected.length > 0) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const c of selected) {
+        const h = this.cardWorldHeight(c);
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x + CARD_WIDTH > maxX) maxX = c.x + CARD_WIDTH;
+        if (c.y + h > maxY) maxY = c.y + h;
+      }
+      const cxWorld = (minX + maxX) / 2;
+      const cyWorld = (minY + maxY) / 2;
+      const stageW = Math.max(240, this.stageSize.width || this.size.width || 368);
+      const stageH = Math.max(240, this.stageSize.height || (this.size.height - 100) || 480);
+      board.zoom = 1;
+      board.pan.x = Math.round(stageW / 2 - cxWorld);
+      board.pan.y = Math.round(stageH / 2 - cyWorld);
+      this.cardScreenHeights.clear();
+      this.lastMeasuredZoom = 1;
+      this.schedulePanSave(board, space, cx);
+      cx.notify();
+      return;
+    }
+    this.setBoardZoom(board, space, 1, null, cx);
+  }
+
+  cardRect(card, board, graphIndex = null) {
     const cz = this.boardZoom(board);
     return {
       x: Math.round(board.pan.x + card.x * cz),
       y: Math.round(board.pan.y + card.y * cz),
       w: Math.round(CARD_WIDTH * cz),
-      h: this.cardScreenHeight(card, cz),
+      h: this.cardScreenHeight(card, cz, graphIndex),
     };
   }
 
@@ -388,7 +461,7 @@ export default class Canvas extends View {
     }
     const listIds = new Set(list.map((c) => c.id));
     if (loopEdges(board).some((e) => listIds.has(e.from) && listIds.has(e.to))) {
-      minY -= 86;
+      minY -= 96;
     }
     const contentW = Math.max(CARD_WIDTH, maxX - minX);
     const contentH = Math.max(120, maxY - minY);
@@ -557,46 +630,66 @@ export default class Canvas extends View {
     return { x0, y0, x1, y1, lx1, ly1, c1x, c1y, c2x, c2y, arrow, midX, midY };
   }
 
-  paintGradientLoopArrow(geom, colorFrom, colorTo, strokeWidth, alphaHex = "eb", cz = 1) {
+  paintGradientLoopArrow(geom, colorFrom, colorTo, strokeWidth, alphaHex = "eb", cz = 1, fillBuckets = null) {
     if (typeof window?.paint_path !== "function") return [];
     const scaledStroke = Math.max(1.3, strokeWidth * Math.max(0.7, cz));
-    const elements = [];
-    const dashes = 16;
-    const maxT = 0.965;
-    const stride = maxT / dashes;
-    const dashLen = stride * 0.72;
-    const subSteps = 3;
-
-    for (let i = 0; i < dashes; i++) {
-      const t0 = i * stride;
-      const t1 = Math.min(maxT, t0 + dashLen);
-      const tMid = (t0 + t1) / 2 / maxT;
-      const segColor = lerpHexColor(colorFrom, colorTo, tMid, alphaHex);
-      const [sx, sy] = evalCubic(geom.x0, geom.y0, geom.c1x, geom.c1y, geom.c2x, geom.c2y, geom.lx1, geom.ly1, t0);
-      const pb = PathBuilder.stroke(scaledStroke).move_to(sx, sy);
-      for (let s = 1; s <= subSteps; s++) {
-        const ts = t0 + ((t1 - t0) * s) / subSteps;
-        const [px, py] = evalCubic(geom.x0, geom.y0, geom.c1x, geom.c1y, geom.c2x, geom.c2y, geom.lx1, geom.ly1, ts);
-        pb.line_to(px, py);
-      }
-      elements.push(window.paint_path(pb.build(), segColor).absolute().inset_0());
-    }
-
     const headColor = withAlpha(colorTo, alphaHex);
     const startColor = withAlpha(colorFrom, alphaHex);
-    const headPath = PathBuilder.fill().add_polygon(geom.arrow, true).build();
-    const dotSize = Math.max(2, 3.2 * cz);
-    const dotPath = PathBuilder.fill()
-      .add_polygon(
-        [
-          [geom.x0, geom.y0 - dotSize],
-          [geom.x0 + dotSize, geom.y0],
-          [geom.x0, geom.y0 + dotSize],
-          [geom.x0 - dotSize, geom.y0],
-        ],
-        true,
+    const pad = Math.ceil(Math.max(10, 14 * cz) + scaledStroke);
+    const minX = Math.floor(Math.min(geom.x0, geom.x1, geom.lx1, geom.c1x, geom.c2x) - pad);
+    const minY = Math.floor(Math.min(geom.y0, geom.y1, geom.ly1, geom.c1y, geom.c2y) - pad);
+    const maxX = Math.ceil(Math.max(geom.x0, geom.x1, geom.lx1, geom.c1x, geom.c2x) + pad);
+    const maxY = Math.ceil(Math.max(geom.y0, geom.y1, geom.ly1, geom.c1y, geom.c2y) + pad);
+    const boxW = Math.max(4, maxX - minX);
+    const boxH = Math.max(4, maxY - minY);
+
+    const dx = geom.x1 - geom.x0;
+    const angle = Math.abs(dx) < 4
+      ? (geom.y1 >= geom.y0 ? 180 : 0)
+      : (dx >= 0 ? 90 : 270);
+    const gradBg =
+      typeof Background?.linear_gradient === "function"
+        ? Background.linear_gradient(angle, startColor, headColor)
+        : startColor;
+
+    const dashOn = Math.max(3.5, 7 * cz);
+    const dashOff = Math.max(2.5, 4.5 * cz);
+    const linePath = PathBuilder.stroke(scaledStroke)
+      .move_to(geom.x0 - minX, geom.y0 - minY)
+      .cubic_bezier_to(
+        geom.lx1 - minX,
+        geom.ly1 - minY,
+        geom.c1x - minX,
+        geom.c1y - minY,
+        geom.c2x - minX,
+        geom.c2y - minY,
       )
+      .dash_array([dashOn, dashOff])
       .build();
+
+    const elements = [
+      window.paint_path(linePath, gradBg).absolute().left(minX).top(minY).w(boxW).h(boxH),
+    ];
+
+    const dotSize = Math.max(2, 3.2 * cz);
+    const dotPoly = [
+      [geom.x0, geom.y0 - dotSize],
+      [geom.x0 + dotSize, geom.y0],
+      [geom.x0, geom.y0 + dotSize],
+      [geom.x0 - dotSize, geom.y0],
+    ];
+    if (fillBuckets) {
+      let headBuilder = fillBuckets.get(headColor);
+      if (!headBuilder) { headBuilder = PathBuilder.fill(); fillBuckets.set(headColor, headBuilder); }
+      headBuilder.add_polygon(geom.arrow, true);
+      let startBuilder = fillBuckets.get(startColor);
+      if (!startBuilder) { startBuilder = PathBuilder.fill(); fillBuckets.set(startColor, startBuilder); }
+      startBuilder.add_polygon(dotPoly, true);
+      return elements;
+    }
+
+    const headPath = PathBuilder.fill().add_polygon(geom.arrow, true).build();
+    const dotPath = PathBuilder.fill().add_polygon(dotPoly, true).build();
     elements.push(
       window.paint_path(headPath, headColor).absolute().inset_0(),
       window.paint_path(dotPath, startColor).absolute().inset_0(),
@@ -604,31 +697,46 @@ export default class Canvas extends View {
     return elements;
   }
 
-  renderEdges(visibleCards, board, space, t) {
+  renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting) {
     const paintElements = [];
     const midButtons = [];
     const byId = new Map(visibleCards.map((c) => [c.id, c]));
     const edges = boardEdges(board);
     const cz = this.boardZoom(board);
+    const canPaint = typeof window?.paint_path === "function";
+    const cullPad = 140;
+    const minVisX = -cullPad;
+    const minVisY = -cullPad;
+    const maxVisX = stageW + cullPad;
+    const maxVisY = stageH + cullPad;
 
-    for (const edge of edges) {
+    // Batched native GPU paths grouped by (color, strokeWidth) and fill color.
+    const strokeBuckets = new Map();
+    const fillBuckets = new Map();
+    const dotSize = Math.max(1.8, 3 * cz);
+
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
       const fromCard = byId.get(edge.from);
       const toCard = byId.get(edge.to);
       if (!fromCard || !toCard) continue;
+      const rectFrom = cardRectMap.get(fromCard.id) ?? this.cardRect(fromCard, board, graphIndex);
+      const rectTo = cardRectMap.get(toCard.id) ?? this.cardRect(toCard, board, graphIndex);
       const isHovered = this.hoveredEdgeId === edge.id;
       const isFocus = this.selectedIds.has(edge.from) || this.selectedIds.has(edge.to);
 
       if (isLoopEdge(edge)) {
-        const cycleCards = computeLoopNodes(board, edge).filter((c) => byId.has(c.id));
-        const cycleRects = (cycleCards.length ? cycleCards : [fromCard, toCard]).map((c) =>
-          this.cardRect(c, board),
+        const cycleCards = (graphIndex.loopNodesByEdgeId.get(edge.id) ?? []).filter((c) => byId.has(c.id));
+        const cycleRects = (cycleCards.length ? cycleCards : [fromCard, toCard]).map(
+          (c) => cardRectMap.get(c.id) ?? this.cardRect(c, board, graphIndex),
         );
-        const geom = this.computeLoopEdgeGeometry(
-          this.cardRect(fromCard, board),
-          this.cardRect(toCard, board),
-          cycleRects,
-          cz,
-        );
+        const geom = this.computeLoopEdgeGeometry(rectFrom, rectTo, cycleRects, cz);
+        const lMinX = Math.min(geom.x0, geom.x1, geom.c1x, geom.c2x);
+        const lMaxX = Math.max(geom.x0, geom.x1, geom.c1x, geom.c2x);
+        const lMinY = Math.min(geom.y0, geom.y1, geom.c1y, geom.c2y);
+        const lMaxY = Math.max(geom.y0, geom.y1, geom.c1y, geom.c2y);
+        if (lMaxX < minVisX || lMinX > maxVisX || lMaxY < minVisY || lMinY > maxVisY) continue;
+
         const fromAccent = t[typeMeta(fromCard.type).colorKey] ?? t.ansi5 ?? t.accent;
         const toAccent = t[typeMeta(toCard.type).colorKey] ?? t.accent;
         const passed = Boolean(edge.passed || fromCard.status === "done");
@@ -636,58 +744,70 @@ export default class Canvas extends View {
         const cTo = passed ? t.done : toAccent;
         const alphaHex = isHovered || isFocus ? "ff" : passed ? "b8" : "d8";
         const width = isHovered || isFocus ? 2.5 : 2.1;
-        paintElements.push(...this.paintGradientLoopArrow(geom, cFrom, cTo, width, alphaHex, cz));
+        if (canPaint) {
+          paintElements.push(...this.paintGradientLoopArrow(geom, cFrom, cTo, width, alphaHex, cz, fillBuckets));
+        }
 
-        const iter = Math.max(1, Number(edge.iteration) || 1);
-        const maxIter = Math.max(1, Number(edge.maxIterations) || 5);
-        const midColor = lerpHexColor(cFrom, cTo, 0.5, "ff");
-        const pillLabel = `↻ ${iter}/${maxIter}${passed ? " ✓" : ""}`;
-        const pillW = Math.max(46, Math.round((pillLabel.length * 6.6 + 14) * Math.max(0.75, cz)));
-        const pillH = Math.max(18, Math.round(21 * Math.max(0.8, cz)));
-        const condTip = edge.until ? ` · Até: ${edge.until}` : " · Sem condição definida";
+        if (geom.midX >= -60 && geom.midX <= stageW + 60 && geom.midY >= -32 && geom.midY <= stageH + 32) {
+          const iter = Math.max(1, Number(edge.iteration) || 1);
+          const maxIter = Math.max(1, Number(edge.maxIterations) || 5);
+          const midColor = lerpHexColor(cFrom, cTo, 0.5, "ff");
+          const compactLoopPill = cz < 0.34;
+          const pillLabel = compactLoopPill
+            ? `↻`
+            : `↻ ${iter}/${maxIter}${passed ? " ✓" : ""}`;
+          const pillH = compactLoopPill ? 15 : Math.max(17, Math.round(21 * Math.max(0.75, cz)));
+          const pillW = compactLoopPill
+            ? 18
+            : Math.max(42, Math.round((pillLabel.length * 6.4 + 12) * Math.max(0.7, cz)));
+          const condTip = edge.until ? ` · Até: ${edge.until}` : " · Sem condição definida";
 
-        midButtons.push(
-          h_flex()
-            .id(`edge-mid-${edge.id}`)
-            .absolute()
-            .left(Math.round(geom.midX - pillW / 2))
-            .top(Math.round(geom.midY - pillH / 2))
-            .h(pillH)
-            .px(7)
-            .items_center()
-            .justify_center()
-            .rounded(Math.round(pillH / 2))
-            .border_1()
-            .border_color(isHovered || isFocus ? midColor : withAlpha(midColor, "88"))
-            .bg(withAlpha(t.popover, "f0"))
-            .text_size(Math.max(8.5, Math.round(10 * Math.max(0.8, cz) * 10) / 10))
-            .font_semibold()
-            .text_color(midColor)
-            .shadow_sm()
-            .cursor_pointer()
-            .tooltip(
-              `Loop ${edge.loopId || "L-01"} (#${fromCard.code} ↺ #${toCard.code}) · Iteração ${iter}/${maxIter}${condTip} · Clique p/ configurar`,
-            )
-            .on_hover((hovered, cx) => {
-              if (hovered) this.hoveredEdgeId = edge.id;
-              else if (this.hoveredEdgeId === edge.id) this.hoveredEdgeId = null;
-              cx.notify();
-            })
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
-              this.openLoopEditor(space, edge);
-            })
-            .child(pillLabel),
-        );
+          midButtons.push(
+            h_flex()
+              .id(`edge-mid-${edge.id}`)
+              .absolute()
+              .left(Math.round(geom.midX - pillW / 2))
+              .top(Math.round(geom.midY - pillH / 2))
+              .h(pillH)
+              .px(compactLoopPill ? 4 : 6)
+              .items_center()
+              .justify_center()
+              .rounded(Math.round(pillH / 2))
+              .border_1()
+              .border_color(isHovered || isFocus ? midColor : withAlpha(midColor, "88"))
+              .bg(withAlpha(t.popover, "f0"))
+              .text_size(compactLoopPill ? 9 : Math.max(8, Math.round(10 * Math.max(0.75, cz) * 10) / 10))
+              .font_semibold()
+              .text_color(midColor)
+              .shadow_sm()
+              .cursor_pointer()
+              .tooltip(
+                `Loop ${edge.loopId || "L-01"} (#${fromCard.code} ↺ #${toCard.code}) · Iteração ${iter}/${maxIter}${condTip} · Clique p/ configurar`,
+              )
+              .on_hover((hovered, cx) => {
+                if (hovered) this.hoveredEdgeId = edge.id;
+                else if (this.hoveredEdgeId === edge.id) this.hoveredEdgeId = null;
+                cx.notify();
+              })
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openLoopEditor(space, edge);
+              })
+              .child(pillLabel),
+          );
+        }
         continue;
       }
 
-      const geom = this.computeEdgeGeometry(
-        this.cardRect(fromCard, board),
-        this.cardRect(toCard, board),
-        cz,
-      );
+      // Fast viewport bounding-box cull for normal edges before bezier math
+      const eMinX = Math.min(rectFrom.x, rectTo.x);
+      const eMaxX = Math.max(rectFrom.x + rectFrom.w, rectTo.x + rectTo.w);
+      const eMinY = Math.min(rectFrom.y, rectTo.y);
+      const eMaxY = Math.max(rectFrom.y + rectFrom.h, rectTo.y + rectTo.h);
+      if (eMaxX < minVisX || eMinX > maxVisX || eMaxY < minVisY || eMinY > maxVisY) continue;
+
+      const geom = this.computeEdgeGeometry(rectFrom, rectTo, cz);
       const satisfied = fromCard.status === "done";
       const color = isHovered
         ? t.ansi1
@@ -697,53 +817,99 @@ export default class Canvas extends View {
             ? t.accent
             : withAlpha(t.muted, "9e");
       const width = isHovered || isFocus ? 2.2 : 1.7;
-      paintElements.push(...this.paintBezierArrow(geom, color, width, false, cz));
+      if (canPaint) {
+        const scaledStroke = Math.round(Math.max(1.1, width * Math.max(0.65, cz)) * 100) / 100;
+        const sKey = `${color}|${scaledStroke}`;
+        let sb = strokeBuckets.get(sKey);
+        if (!sb) {
+          sb = { color, builder: PathBuilder.stroke(scaledStroke) };
+          strokeBuckets.set(sKey, sb);
+        }
+        sb.builder
+          .move_to(geom.x0, geom.y0)
+          .cubic_bezier_to(geom.lx1, geom.ly1, geom.c1x, geom.c1y, geom.c2x, geom.c2y);
 
-      midButtons.push(
-        div()
-          .id(`edge-mid-${edge.id}`)
-          .absolute()
-          .left(Math.round(geom.midX - 9))
-          .top(Math.round(geom.midY - 9))
-          .size(18)
-          .flex()
-          .items_center()
-          .justify_center()
-          .rounded(9)
-          .cursor_pointer()
-          .tooltip(`Remover conexão #${fromCard.code} → #${toCard.code}`)
-          .on_hover((hovered, cx) => {
-            if (hovered) this.hoveredEdgeId = edge.id;
-            else if (this.hoveredEdgeId === edge.id) this.hoveredEdgeId = null;
-            cx.notify();
-          })
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx.stop_propagation();
-            this.hoveredEdgeId = null;
-            cx.spawn(async (cx) => {
-              await disconnectEdge(space, edge.id);
-              if (board.autoFlow) {
-                await autoArrangeBoard(space, this.stageSize.width || 368, this.cardWorldHeights, {
-                  archived: this.viewArchived,
-                });
-              }
+        let fb = fillBuckets.get(color);
+        if (!fb) {
+          fb = PathBuilder.fill();
+          fillBuckets.set(color, fb);
+        }
+        fb.add_polygon(geom.arrow, true);
+        fb.add_polygon(
+          [
+            [geom.x0, geom.y0 - dotSize],
+            [geom.x0 + dotSize, geom.y0],
+            [geom.x0, geom.y0 + dotSize],
+            [geom.x0 - dotSize, geom.y0],
+          ],
+          true,
+        );
+      }
+
+      if (
+        !isInteracting &&
+        (cz >= 0.34 || isFocus || isHovered) &&
+        geom.midX >= -24 &&
+        geom.midX <= stageW + 24 &&
+        geom.midY >= -24 &&
+        geom.midY <= stageH + 24
+      ) {
+        midButtons.push(
+          div()
+            .id(`edge-mid-${edge.id}`)
+            .absolute()
+            .left(Math.round(geom.midX - 9))
+            .top(Math.round(geom.midY - 9))
+            .size(18)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(9)
+            .cursor_pointer()
+            .tooltip(`Remover conexão #${fromCard.code} → #${toCard.code}`)
+            .on_hover((hovered, cx) => {
+              if (hovered) this.hoveredEdgeId = edge.id;
+              else if (this.hoveredEdgeId === edge.id) this.hoveredEdgeId = null;
               cx.notify();
-            });
-            cx.notify();
-          })
-          .when(isHovered, (el) =>
-            el
-              .bg(t.ansi1)
-              .text_color(t.accent_foreground)
-              .text_size(11)
-              .font_semibold()
-              .child("×"),
-          )
-          .when(!isHovered && isFocus, (el) =>
-            el.child(div().size(6).rounded(3).bg(color)),
-          ),
-      );
+            })
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.hoveredEdgeId = null;
+              cx.spawn(async (cx) => {
+                await disconnectEdge(space, edge.id);
+                if (board.autoFlow) {
+                  await autoArrangeBoard(space, this.stageSize.width || 368, this.cardWorldHeights, {
+                    archived: this.viewArchived,
+                  });
+                }
+                cx.notify();
+              });
+              cx.notify();
+            })
+            .when(isHovered, (el) =>
+              el
+                .bg(t.ansi1)
+                .text_color(t.accent_foreground)
+                .text_size(11)
+                .font_semibold()
+                .child("×"),
+            )
+            .when(!isHovered && isFocus, (el) =>
+              el.child(div().size(6).rounded(3).bg(color)),
+            ),
+        );
+      }
+    }
+
+    // Flush batched strokes and fills into minimal native GPU paint_path elements.
+    if (canPaint) {
+      for (const { color, builder } of strokeBuckets.values()) {
+        paintElements.push(window.paint_path(builder.build(), color).absolute().inset_0());
+      }
+      for (const [color, builder] of fillBuckets.entries()) {
+        paintElements.push(window.paint_path(builder.build(), color).absolute().inset_0());
+      }
     }
 
     // Live dashed preview arrow while connecting (shows top-arc gradient preview when closing a loop!)
@@ -751,11 +917,11 @@ export default class Canvas extends View {
     if (srcId) {
       const fromCard = byId.get(srcId);
       if (fromCard) {
-        const rectA = this.cardRect(fromCard, board);
+        const rectA = cardRectMap.get(fromCard.id) ?? this.cardRect(fromCard, board, graphIndex);
         const hoverCard =
           this.hoveredCardId && this.hoveredCardId !== srcId ? byId.get(this.hoveredCardId) : null;
         if (hoverCard && hasDepPath(board, hoverCard.id, fromCard.id)) {
-          const rectB = this.cardRect(hoverCard, board);
+          const rectB = cardRectMap.get(hoverCard.id) ?? this.cardRect(hoverCard, board, graphIndex);
           const geom = this.computeLoopEdgeGeometry(rectA, rectB, [rectA, rectB], cz);
           const fromAccent = t[typeMeta(fromCard.type).colorKey] ?? t.ansi5 ?? t.accent;
           const toAccent = t[typeMeta(hoverCard.type).colorKey] ?? t.accent;
@@ -763,7 +929,7 @@ export default class Canvas extends View {
         } else {
           let rectB = null;
           if (hoverCard) {
-            rectB = this.cardRect(hoverCard, board);
+            rectB = cardRectMap.get(hoverCard.id) ?? this.cardRect(hoverCard, board, graphIndex);
           } else if (this.connectCursor) {
             rectB = { x: this.connectCursor.x - 1, y: this.connectCursor.y - 1, w: 2, h: 2 };
           }
@@ -825,8 +991,9 @@ export default class Canvas extends View {
     cx.notify();
   }
 
-  renderCard(card, board, space, t, drag) {
+  renderCard(card, board, space, t, drag, graphIndex, rect) {
     const cz = this.boardZoom(board);
+    const lod = cz < 0.38 ? "overview" : cz < 0.68 ? "compact" : "full";
     const sc = (v, min = 1) => Math.max(min, Math.round(v * cz));
     const fs = (v, min = 6) => Math.max(min, Math.round(v * cz * 10) / 10);
 
@@ -841,56 +1008,61 @@ export default class Canvas extends View {
     const isConnectTarget = Boolean(connectSrc && connectSrc !== card.id && this.hoveredCardId === card.id);
     const isDone = card.status === "done";
     const isDoing = card.status === "doing";
-    const checks = checklistProgress(card.body);
-    const blockers = !isDone ? blockingCards(board, card.id) : [];
-    const cardLoops = computeCardLoops(board, card.id);
+    const checks = graphIndex.checklistByCardId.get(card.id) ?? null;
+    const blockers = !isDone ? (graphIndex.blockersByCardId.get(card.id) ?? []) : [];
+    const cardLoops = graphIndex.loopsByCardId.get(card.id) ?? [];
     const primaryLoop = cardLoops[0] ?? null;
-    const maxPreviewChars = cz < 0.58 ? 80 : 125;
-    const bodyPreview = (card.body ?? "")
-      .replace(/^\s*[-*]\s+\[[ xX]\]\s*/gm, "• ")
-      .trim()
-      .slice(0, maxPreviewChars);
+    const bodyPreview = lod === "full" ? (graphIndex.bodyPreviewByCardId.get(card.id) ?? "") : "";
 
-    const cardW = Math.round(CARD_WIDTH * cz);
-    const cardRadius = Math.max(5, Math.round(10 * cz));
-    const innerRadius = Math.max(4, cardRadius - 1);
-    const accentH = Math.max(2, Math.round(3 * cz));
-    const pad = sc(10, 5);
-    const gap = sc(6, 3);
-    const screenX = Math.round(board.pan.x + card.x * cz);
-    const screenY = Math.round(board.pan.y + card.y * cz);
+    const cardW = Math.max(26, rect?.w ?? Math.round(CARD_WIDTH * cz));
+    const boundedH = lod !== "full" ? (rect?.h ?? this.cardScreenHeight(card, cz, graphIndex)) : null;
+    const cardRadius = lod === "overview" ? Math.max(3, Math.round(8 * cz)) : Math.max(5, Math.round(10 * cz));
+    const innerRadius = Math.max(2, cardRadius - 1);
+    const accentH = lod === "overview" ? Math.max(3, Math.round(4 * cz)) : Math.max(2, Math.round(3 * cz));
+    const pad = lod === "overview" ? Math.max(2, Math.round(6 * cz)) : sc(10, 5);
+    const gap = lod === "overview" ? Math.max(1, Math.round(4 * cz)) : sc(6, 3);
+    const screenX = rect?.x ?? Math.round(board.pan.x + card.x * cz);
+    const screenY = rect?.y ?? Math.round(board.pan.y + card.y * cz);
+    const statusColor = isDone ? t.done : isDoing ? t.working : t.dim;
 
-    return v_flex()
+    const cardShell = v_flex()
       .id(`cc-${card.id}`)
       .absolute()
       .left(screenX)
       .top(screenY)
       .w(cardW)
+      .when(boundedH !== null, (el) => el.h(boundedH))
       .rounded(cardRadius)
       .bg(t.background)
       .border_1()
       .border_color(
         isConnectTarget || isConnectSrc || isRightDragging || isSelected || isMoving
           ? t.accent
-          : t.border,
+          : lod === "overview"
+            ? withAlpha(accent, "55")
+            : t.border,
       )
       .when(isRightDragging, (el) => el.border_dashed().opacity(0.6))
       .when(isDone && !isRightDragging, (el) => el.opacity(0.64))
       .when(isMoving, (el) => el.shadow_lg().cursor_grabbing())
       .when(Boolean(connectSrc && connectSrc !== card.id), (el) => el.cursor_pointer())
       .when(!isMoving && !connectSrc, (el) => el.shadow_sm().cursor_grab())
+      .when(lod !== "full", (el) =>
+        el.tooltip(`#${card.code} [${meta.short} · ${isDone ? "Done" : isDoing ? "Doing" : "Todo"}] ${card.title}`),
+      )
       .overflow_hidden()
       .on_size_change((size, cx) => {
+        if (lod !== "full") return;
         const appZoom = settings().zoom || 1;
         const h = Math.round(size.height / appZoom);
         const prev = this.cardScreenHeights.get(card.id);
         if (h > 14) {
-          if (cz >= 0.75) {
+          if (cz >= 0.78) {
             this.cardWorldHeights.set(card.id, Math.round(h / cz));
           }
           if (prev === undefined || Math.abs(h - prev) > 2) {
             this.cardScreenHeights.set(card.id, h);
-            if (boardEdges(board).length > 0) cx.notify();
+            if (!this.panDrag?.moved && boardEdges(board).length > 0) cx.notify();
           }
         }
       })
@@ -978,32 +1150,89 @@ export default class Canvas extends View {
           .top(0)
           .left(0)
           .right(0)
-          .h(Math.max(innerRadius + 2, accentH + 4))
+          .h(Math.max(innerRadius + 2, accentH + 3))
           .rounded_t(innerRadius)
           .border_t(accentH)
           .border_color(accent),
-      )
-      .child(
+      );
+
+    // Tier 3: Bird's-eye overview tile (10% - 37% zoom) — zero overlap, crisp macro map!
+    if (lod === "overview") {
+      const showTitle = boundedH >= 32 && cardW >= 44;
+      return cardShell.child(
         v_flex()
+          .size_full()
+          .min_h(0)
           .pt(pad + accentH)
           .pb(pad)
           .px(pad)
           .gap(gap)
+          .overflow_hidden()
           .child(
             h_flex()
+              .items_center()
+              .gap(3)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(Math.max(7, Math.round(24 * cz * 10) / 10))
+                  .font_semibold()
+                  .text_color(accent)
+                  .child(`#${card.code}`),
+              )
+              .child(
+                div()
+                  .flex_none()
+                  .size(Math.max(4, Math.round(14 * cz)))
+                  .rounded(4)
+                  .bg(statusColor),
+              ),
+          )
+          .when(showTitle, (el) =>
+            el.child(
+              div()
+                .flex_1()
+                .min_h(0)
+                .w_full()
+                .overflow_hidden()
+                .text_size(Math.max(6.5, Math.round(22 * cz * 10) / 10))
+                .text_color(withAlpha(t.foreground, "cc"))
+                .whitespace_normal()
+                .child(card.title),
+            ),
+          ),
+      );
+    }
+
+    // Tier 2: Compact card (38% - 67% zoom) — header + title + key badges, bounded height!
+    if (lod === "compact") {
+      return cardShell.child(
+        v_flex()
+          .size_full()
+          .min_h(0)
+          .pt(pad + accentH)
+          .pb(pad)
+          .px(pad)
+          .gap(gap)
+          .overflow_hidden()
+          .child(
+            h_flex()
+              .flex_none()
               .items_center()
               .gap(sc(5, 3))
               .when(isMultiSelected, (el) =>
                 el.child(
                   div()
                     .flex_none()
-                    .size(sc(15, 11))
+                    .size(sc(14, 10))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(sc(4, 2))
                     .bg(t.accent)
-                    .text_size(fs(9.5, 6.5))
+                    .text_size(fs(9, 6.5))
                     .font_semibold()
                     .text_color(t.accent_foreground)
                     .child("✓"),
@@ -1013,7 +1242,7 @@ export default class Canvas extends View {
                 div()
                   .flex_none()
                   .px(sc(5, 3))
-                  .h(sc(17, 11))
+                  .h(sc(16, 11))
                   .flex()
                   .items_center()
                   .rounded(sc(4, 2))
@@ -1032,245 +1261,372 @@ export default class Canvas extends View {
                   .child(`#${card.code}`),
               )
               .when(card.priority === "high", (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .size(sc(6, 4))
-                    .rounded(sc(3, 2))
-                    .bg(t.ansi1)
-                    .tooltip("Prioridade alta"),
-                ),
+                el.child(div().flex_none().size(sc(6, 4)).rounded(sc(3, 2)).bg(t.ansi1)),
               )
               .child(div().flex_1())
               .child(
-                h_flex()
-                  .id(`cc-st-${card.id}`)
-                  .h(sc(18, 12))
-                  .px(sc(5, 3))
-                  .gap(sc(4, 2))
-                  .items_center()
-                  .rounded(sc(5, 3))
-                  .cursor_pointer()
-                  .bg(isDoing ? withAlpha(t.working, "22") : isDone ? withAlpha(t.done, "22") : t.raised)
-                  .hover((s) => s.bg(t.hover))
-                  .tooltip("Alternar status (Todo → Doing → Done)")
-                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    const next = nextStatus(card.status);
-                    card.status = next;
-                    cx.spawn(async () => {
-                      await updateCard(space, card.id, { status: next });
-                    });
-                    cx.notify();
-                  })
-                  .child(
-                    div()
-                      .size(sc(6, 4))
-                      .rounded(sc(3, 2))
-                      .bg(isDone ? t.done : isDoing ? t.working : t.dim),
-                  )
-                  .child(
-                    div()
-                      .text_size(fs(10, 6.5))
-                      .text_color(isDone ? t.done : isDoing ? t.working : t.muted)
-                      .child(isDone ? "Done" : isDoing ? "Doing" : "Todo"),
-                  ),
+                div()
+                  .flex_none()
+                  .size(sc(8, 5))
+                  .rounded(4)
+                  .bg(statusColor),
               ),
           )
           .child(
             div()
+              .flex_1()
+              .min_h(0)
               .w_full()
               .min_w(0)
-              .text_size(fs(12.5, 7.2))
+              .overflow_hidden()
+              .text_size(fs(12.5, 7.8))
               .font_semibold()
               .text_color(t.foreground)
               .whitespace_normal()
               .child(card.title),
           )
-          .when(Boolean(bodyPreview), (el) =>
+          .when(Boolean(checks || primaryLoop || card.images?.length), (el) =>
             el.child(
-              div()
-                .w_full()
-                .min_w(0)
-                .text_size(fs(11.3, 6.5))
-                .text_color(t.muted)
-                .whitespace_normal()
-                .child(bodyPreview.length >= maxPreviewChars ? bodyPreview + "…" : bodyPreview),
+              h_flex()
+                .flex_none()
+                .items_center()
+                .gap(sc(4, 2))
+                .when(Boolean(checks), (row) =>
+                  row.child(
+                    div()
+                      .px(sc(4, 2))
+                      .py(1)
+                      .rounded(sc(3, 2))
+                      .bg(t.raised)
+                      .text_size(fs(9.5, 6.5))
+                      .text_color(checks.done === checks.total ? t.done : t.muted)
+                      .child(`${checks.done}/${checks.total}`),
+                  ),
+                )
+                .when(Boolean(card.images?.length), (row) =>
+                  row.child(
+                    div()
+                      .px(sc(4, 2))
+                      .py(1)
+                      .rounded(sc(3, 2))
+                      .bg(withAlpha(t.accent, "1c"))
+                      .text_size(fs(9.5, 6.2))
+                      .text_color(t.accent)
+                      .child(`img ${card.images.length}`),
+                  ),
+                )
+                .when(Boolean(primaryLoop), (row) => {
+                  const lpColor = primaryLoop.passed ? t.done : (t.ansi5 ?? t.accent);
+                  const lpLabel =
+                    primaryLoop.role === "gate"
+                      ? `↻ gate`
+                      : `↻ ${primaryLoop.iteration}/${primaryLoop.maxIterations}`;
+                  return row.child(
+                    div()
+                      .px(sc(4, 2))
+                      .py(1)
+                      .rounded(sc(3, 2))
+                      .bg(withAlpha(lpColor, "22"))
+                      .text_size(fs(9.5, 6.2))
+                      .font_medium()
+                      .text_color(lpColor)
+                      .child(lpLabel),
+                  );
+                }),
             ),
-          )
-          .child(
-            h_flex()
-              .pt(sc(2, 1))
-              .items_center()
-              .gap(sc(5, 3))
-              .when(Boolean(checks), (el) =>
-                el.child(
+          ),
+      );
+    }
+
+    // Tier 1: Full detail card (>= 68% zoom)
+    return cardShell.child(
+      v_flex()
+        .pt(pad + accentH)
+        .pb(pad)
+        .px(pad)
+        .gap(gap)
+        .child(
+          h_flex()
+            .items_center()
+            .gap(sc(5, 3))
+            .when(isMultiSelected, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .size(sc(15, 11))
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(sc(4, 2))
+                  .bg(t.accent)
+                  .text_size(fs(9.5, 6.5))
+                  .font_semibold()
+                  .text_color(t.accent_foreground)
+                  .child("✓"),
+              ),
+            )
+            .child(
+              div()
+                .flex_none()
+                .px(sc(5, 3))
+                .h(sc(17, 11))
+                .flex()
+                .items_center()
+                .rounded(sc(4, 2))
+                .bg(withAlpha(accent, "24"))
+                .text_size(fs(9.5, 6.5))
+                .font_semibold()
+                .text_color(accent)
+                .child(meta.short),
+            )
+            .child(
+              div()
+                .flex_none()
+                .text_size(fs(11.5, 7.2))
+                .font_semibold()
+                .text_color(withAlpha(t.foreground, "dc"))
+                .child(`#${card.code}`),
+            )
+            .when(card.priority === "high", (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .size(sc(6, 4))
+                  .rounded(sc(3, 2))
+                  .bg(t.ansi1)
+                  .tooltip("Prioridade alta"),
+              ),
+            )
+            .child(div().flex_1())
+            .child(
+              h_flex()
+                .id(`cc-st-${card.id}`)
+                .h(sc(18, 12))
+                .px(sc(5, 3))
+                .gap(sc(4, 2))
+                .items_center()
+                .rounded(sc(5, 3))
+                .cursor_pointer()
+                .bg(isDoing ? withAlpha(t.working, "22") : isDone ? withAlpha(t.done, "22") : t.raised)
+                .hover((s) => s.bg(t.hover))
+                .tooltip("Alternar status (Todo → Doing → Done)")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  const next = nextStatus(card.status);
+                  card.status = next;
+                  cx.spawn(async () => {
+                    await updateCard(space, card.id, { status: next });
+                  });
+                  cx.notify();
+                })
+                .child(
                   div()
-                    .px(sc(5, 3))
-                    .py(1)
-                    .rounded(sc(4, 2))
-                    .bg(t.raised)
+                    .size(sc(6, 4))
+                    .rounded(sc(3, 2))
+                    .bg(statusColor),
+                )
+                .child(
+                  div()
                     .text_size(fs(10, 6.5))
-                    .text_color(checks.done === checks.total ? t.done : t.muted)
-                    .child(`☑ ${checks.done}/${checks.total}`),
+                    .text_color(isDone ? t.done : isDoing ? t.working : t.muted)
+                    .child(isDone ? "Done" : isDoing ? "Doing" : "Todo"),
                 ),
-              )
-              .when(Boolean(card.images?.length), (el) =>
-                el.child(
-                  div()
-                    .px(sc(5, 3))
-                    .py(1)
-                    .rounded(sc(4, 2))
-                    .bg(withAlpha(t.accent, "1c"))
-                    .text_size(fs(9.5, 6.2))
-                    .text_color(t.accent)
-                    .tooltip(
-                      `${card.images.length} ${card.images.length === 1 ? "imagem anexada" : "imagens anexadas"}`,
-                    )
-                    .child(`img ${card.images.length}`),
-                ),
-              )
-              .when(blockers.length > 0, (el) =>
-                el.child(
-                  div()
-                    .px(sc(5, 3))
-                    .py(1)
-                    .rounded(sc(4, 2))
-                    .bg(withAlpha(t.blocked, "1f"))
-                    .text_size(fs(9.5, 6.2))
-                    .text_color(t.blocked)
-                    .tooltip(`Aguardando: ${blockers.map((b) => `#${b.code}`).join(", ")}`)
-                    .child(`← #${blockers[0].code}${blockers.length > 1 ? ` +${blockers.length - 1}` : ""}`),
-                ),
-              )
-              .when(Boolean(primaryLoop), (el) => {
-                const lpColor = primaryLoop.passed ? t.done : (t.ansi5 ?? t.accent);
-                const lpLabel =
-                  primaryLoop.role === "gate"
-                    ? `↻ gate`
-                    : primaryLoop.role === "entry"
-                      ? `↻ ${primaryLoop.iteration}/${primaryLoop.maxIterations}`
-                      : `↻ ${primaryLoop.id}`;
-                const lpTip =
-                  `Loop ${primaryLoop.id} (${primaryLoop.role}) · ${primaryLoop.nodes.map((c) => `#${c}`).join(" → ")} ↺ #${primaryLoop.entry}` +
-                  (primaryLoop.until ? ` · Até: ${primaryLoop.until}` : "");
-                return el.child(
-                  div()
-                    .id(`cc-loop-${card.id}`)
-                    .px(sc(5, 3))
-                    .py(1)
-                    .rounded(sc(4, 2))
-                    .bg(withAlpha(lpColor, "22"))
-                    .text_size(fs(9.5, 6.2))
-                    .font_medium()
-                    .text_color(lpColor)
-                    .cursor_pointer()
-                    .tooltip(lpTip)
-                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                    .on_click((_e, cx) => {
-                      cx.stop_propagation();
-                      const edge = boardEdges(board).find((e) => e.id === primaryLoop.edgeId);
-                      if (edge) this.openLoopEditor(space, edge);
-                    })
-                    .child(lpLabel),
-                );
-              })
-              .child(div().flex_1())
-              .child(
+            ),
+        )
+        .child(
+          div()
+            .w_full()
+            .min_w(0)
+            .text_size(fs(12.5, 7.2))
+            .font_semibold()
+            .text_color(t.foreground)
+            .whitespace_normal()
+            .child(card.title),
+        )
+        .when(Boolean(bodyPreview), (el) =>
+          el.child(
+            div()
+              .w_full()
+              .min_w(0)
+              .text_size(fs(11.3, 6.5))
+              .text_color(t.muted)
+              .whitespace_normal()
+              .child(bodyPreview),
+          ),
+        )
+        .child(
+          h_flex()
+            .pt(sc(2, 1))
+            .items_center()
+            .gap(sc(5, 3))
+            .when(Boolean(checks), (el) =>
+              el.child(
                 div()
-                  .id(`cc-link-${card.id}`)
                   .px(sc(5, 3))
                   .py(1)
                   .rounded(sc(4, 2))
+                  .bg(t.raised)
                   .text_size(fs(10, 6.5))
-                  .bg(isConnectSrc ? withAlpha(t.accent, "28") : t.background)
-                  .text_color(isConnectSrc ? t.accent : t.dim)
-                  .cursor_crosshair()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .tooltip("Arraste até outro card (ou clique) para conectar dependência")
-                  .on_mouse_down("left", (e, cx) => {
-                    cx.stop_propagation();
-                    this.selectedIds = new Set([card.id]);
-                    this.connectDrag = {
-                      fromId: card.id,
-                      startMouse: e.position,
-                      moved: false,
-                    };
-                    if (this.stageBounds) {
-                      const z = settings().zoom || 1;
-                      this.connectCursor = {
-                        x: (e.position.x - this.stageBounds.x) / z,
-                        y: (e.position.y - this.stageBounds.y) / z,
-                      };
-                    }
-                    this.handle?.focus();
-                    cx.notify();
-                  })
-                  .child("○→"),
-              )
-              .child(
+                  .text_color(checks.done === checks.total ? t.done : t.muted)
+                  .child(`☑ ${checks.done}/${checks.total}`),
+              ),
+            )
+            .when(Boolean(card.images?.length), (el) =>
+              el.child(
                 div()
-                  .id(`cc-ref-${card.id}`)
                   .px(sc(5, 3))
                   .py(1)
                   .rounded(sc(4, 2))
-                  .text_size(fs(10, 6.5))
-                  .text_color(t.dim)
-                  .cursor_copy()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .tooltip("Clique para copiar referência · Arraste c/ botão direito para um terminal")
+                  .bg(withAlpha(t.accent, "1c"))
+                  .text_size(fs(9.5, 6.2))
+                  .text_color(t.accent)
+                  .tooltip(
+                    `${card.images.length} ${card.images.length === 1 ? "imagem anexada" : "imagens anexadas"}`,
+                  )
+                  .child(`img ${card.images.length}`),
+              ),
+            )
+            .when(blockers.length > 0, (el) =>
+              el.child(
+                div()
+                  .px(sc(5, 3))
+                  .py(1)
+                  .rounded(sc(4, 2))
+                  .bg(withAlpha(t.blocked, "1f"))
+                  .text_size(fs(9.5, 6.2))
+                  .text_color(t.blocked)
+                  .tooltip(`Aguardando: ${blockers.map((b) => `#${b.code}`).join(", ")}`)
+                  .child(`← #${blockers[0].code}${blockers.length > 1 ? ` +${blockers.length - 1}` : ""}`),
+              ),
+            )
+            .when(Boolean(primaryLoop), (el) => {
+              const lpColor = primaryLoop.passed ? t.done : (t.ansi5 ?? t.accent);
+              const lpLabel =
+                primaryLoop.role === "gate"
+                  ? `↻ gate`
+                  : primaryLoop.role === "entry"
+                    ? `↻ ${primaryLoop.iteration}/${primaryLoop.maxIterations}`
+                    : `↻ ${primaryLoop.id}`;
+              const lpTip =
+                `Loop ${primaryLoop.id} (${primaryLoop.role}) · ${primaryLoop.nodes.map((c) => `#${c}`).join(" → ")} ↺ #${primaryLoop.entry}` +
+                (primaryLoop.until ? ` · Até: ${primaryLoop.until}` : "");
+              return el.child(
+                div()
+                  .id(`cc-loop-${card.id}`)
+                  .px(sc(5, 3))
+                  .py(1)
+                  .rounded(sc(4, 2))
+                  .bg(withAlpha(lpColor, "22"))
+                  .text_size(fs(9.5, 6.2))
+                  .font_medium()
+                  .text_color(lpColor)
+                  .cursor_pointer()
+                  .tooltip(lpTip)
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
-                    const ref = formatCardReference(board, card);
-                    cx.write_to_clipboard(ref);
-                    cx.spawn(async () => {
-                      await syncCardMarkdown(board, card, space).catch(() => {});
-                    });
-                    notify({
-                      title: `Referência #${card.code} copiada`,
-                      body: card.title,
-                      level: "info",
-                      timeout: 1800,
-                    });
+                    const edge = boardEdges(board).find((e) => e.id === primaryLoop.edgeId);
+                    if (edge) this.openLoopEditor(space, edge);
                   })
-                  .child("↗ ref"),
-              ),
-          ),
-      );
+                  .child(lpLabel),
+              );
+            })
+            .child(div().flex_1())
+            .child(
+              div()
+                .id(`cc-link-${card.id}`)
+                .px(sc(5, 3))
+                .py(1)
+                .rounded(sc(4, 2))
+                .text_size(fs(10, 6.5))
+                .bg(isConnectSrc ? withAlpha(t.accent, "28") : t.background)
+                .text_color(isConnectSrc ? t.accent : t.dim)
+                .cursor_crosshair()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Arraste até outro card (ou clique) para conectar dependência")
+                .on_mouse_down("left", (e, cx) => {
+                  cx.stop_propagation();
+                  this.selectedIds = new Set([card.id]);
+                  this.connectDrag = {
+                    fromId: card.id,
+                    startMouse: e.position,
+                    moved: false,
+                  };
+                  if (this.stageBounds) {
+                    const z = settings().zoom || 1;
+                    this.connectCursor = {
+                      x: (e.position.x - this.stageBounds.x) / z,
+                      y: (e.position.y - this.stageBounds.y) / z,
+                    };
+                  }
+                  this.handle?.focus();
+                  cx.notify();
+                })
+                .child("○→"),
+            )
+            .child(
+              div()
+                .id(`cc-ref-${card.id}`)
+                .px(sc(5, 3))
+                .py(1)
+                .rounded(sc(4, 2))
+                .text_size(fs(10, 6.5))
+                .text_color(t.dim)
+                .cursor_copy()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Clique para copiar referência · Arraste c/ botão direito para um terminal")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  const ref = formatCardReference(board, card);
+                  cx.write_to_clipboard(ref);
+                  cx.spawn(async () => {
+                    await syncCardMarkdown(board, card, space).catch(() => {});
+                  });
+                  notify({
+                    title: `Referência #${card.code} copiada`,
+                    body: card.title,
+                    level: "info",
+                    timeout: 1800,
+                  });
+                })
+                .child("↗ ref"),
+            ),
+        ),
+    );
   }
 
   renderGrid(board, t) {
     const cz = this.boardZoom(board);
-    const step = Math.max(24, GRID_STEP * cz);
+    const worldStep = cz < 0.28 ? GRID_STEP * 4 : cz < 0.58 ? GRID_STEP * 2 : GRID_STEP;
+    const step = Math.max(28, worldStep * cz);
     const w = Math.max(300, this.stageSize.width || this.size.width || 368);
     const h = Math.max(300, this.stageSize.height || this.size.height || 600);
     const offX = ((board.pan.x % step) + step) % step;
     const offY = ((board.pan.y % step) + step) % step;
+    const gridColor = withAlpha(t.border, cz < 0.45 ? "0c" : "12");
+    if (typeof window?.paint_path === "function") {
+      const pb = PathBuilder.stroke(1);
+      let hasLine = false;
+      for (let x = offX; x < w; x += step) {
+        const rx = Math.round(x) + 0.5;
+        pb.move_to(rx, 0).line_to(rx, h);
+        hasLine = true;
+      }
+      for (let y = offY; y < h; y += step) {
+        const ry = Math.round(y) + 0.5;
+        pb.move_to(0, ry).line_to(w, ry);
+        hasLine = true;
+      }
+      return hasLine ? [window.paint_path(pb.build(), gridColor).absolute().inset_0()] : [];
+    }
     const lines = [];
-    const gridColor = withAlpha(t.border, "12");
     for (let x = offX; x < w; x += step) {
-      lines.push(
-        div()
-          .absolute()
-          .left(Math.round(x))
-          .top(0)
-          .w(1)
-          .h(h)
-          .bg(gridColor),
-      );
+      lines.push(div().absolute().left(Math.round(x)).top(0).w(1).h(h).bg(gridColor));
     }
     for (let y = offY; y < h; y += step) {
-      lines.push(
-        div()
-          .absolute()
-          .left(0)
-          .top(Math.round(y))
-          .w(w)
-          .h(1)
-          .bg(gridColor),
-      );
+      lines.push(div().absolute().left(0).top(Math.round(y)).w(w).h(1).bg(gridColor));
     }
     return lines;
   }
@@ -1325,9 +1681,36 @@ export default class Canvas extends View {
       activeConnectFromId && this.hoveredCardId && this.hoveredCardId !== activeConnectFromId
         ? allCards.find((c) => c.id === this.hoveredCardId)
         : null;
+    const graphIndex = getBoardGraphIndex(board);
+    const stageW = Math.max(300, this.stageSize.width || this.size.width || 368);
+    const stageH = Math.max(300, this.stageSize.height || this.size.height || 600);
+    const isInteracting = Boolean(this.panDrag?.moved || this.cardDrag?.moved);
+    const cardRectMap = new Map();
+    const mountedCards = [];
+    const cardCullPad = 140;
+    if (board) {
+      for (let i = 0; i < visibleCards.length; i++) {
+        const card = visibleCards[i];
+        const rect = this.cardRect(card, board, graphIndex);
+        cardRectMap.set(card.id, rect);
+        const keepPinned =
+          card.id === activeConnectFromId ||
+          Boolean(this.cardDrag?.origPositions?.has(card.id)) ||
+          (drag.active && drag.cardId === card.id);
+        if (
+          keepPinned ||
+          (rect.x + rect.w >= -cardCullPad &&
+            rect.x <= stageW + cardCullPad &&
+            rect.y + rect.h >= -cardCullPad &&
+            rect.y <= stageH + cardCullPad)
+        ) {
+          mountedCards.push(card);
+        }
+      }
+    }
     const edgesView =
       board && !checking()
-        ? this.renderEdges(visibleCards, board, space, t)
+        ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting)
         : { paintElements: [], midButtons: [] };
 
     const filterChip = (id, label, active, color, onClick) =>
@@ -1389,13 +1772,13 @@ export default class Canvas extends View {
           cx.notify();
         } else if (board && space && (e.key === "+" || e.key === "=")) {
           cx.stop_propagation();
-          this.setBoardZoom(board, space, this.boardZoom(board) + 0.15, null, cx);
+          this.setBoardZoom(board, space, this.boardZoom(board) * 1.25, null, cx);
         } else if (board && space && e.key === "-") {
           cx.stop_propagation();
-          this.setBoardZoom(board, space, this.boardZoom(board) - 0.15, null, cx);
+          this.setBoardZoom(board, space, this.boardZoom(board) / 1.25, null, cx);
         } else if (board && space && e.key === "0") {
           cx.stop_propagation();
-          this.setBoardZoom(board, space, 1, null, cx);
+          this.zoomToSelectionOrReset(board, space, cx);
         } else if (board && space && e.key === "f" && !e.modifiers?.control && !e.modifiers?.platform) {
           cx.stop_propagation();
           this.fitBoardToView(board, space, visibleCards, cx);
@@ -1474,7 +1857,7 @@ export default class Canvas extends View {
                 this.connectDrag.fromId,
               );
               this.hoveredCardId = hit?.id ?? null;
-              cx.notify();
+              this.requestInteractiveNotify(cx);
             }
             return;
           }
@@ -1487,7 +1870,7 @@ export default class Canvas extends View {
               this.connectFromId,
             );
             this.hoveredCardId = hit?.id ?? null;
-            cx.notify();
+            this.requestInteractiveNotify(cx);
           }
         }
 
@@ -1505,7 +1888,7 @@ export default class Canvas extends View {
               cx.spawn(async () => { await saveBoard(board, space); });
             }
             this.cardDrag = null;
-            cx.notify();
+            this.flushInteractiveNotify(cx);
             return;
           }
           const boardZ = this.boardZoom(board);
@@ -1515,14 +1898,20 @@ export default class Canvas extends View {
             this.cardDrag.moved = true;
           }
           if (this.cardDrag.moved) {
+            let changed = false;
             for (const [id, orig] of this.cardDrag.origPositions.entries()) {
               const card = board.cards.find((c) => c.id === id);
               if (card) {
-                card.x = Math.round(orig.x + dx);
-                card.y = Math.round(orig.y + dy);
+                const nx = Math.round(orig.x + dx);
+                const ny = Math.round(orig.y + dy);
+                if (nx !== card.x || ny !== card.y) {
+                  card.x = nx;
+                  card.y = ny;
+                  changed = true;
+                }
               }
             }
-            cx.notify();
+            if (changed) this.requestInteractiveNotify(cx);
           }
           return;
         }
@@ -1532,7 +1921,7 @@ export default class Canvas extends View {
           if (e.pressed_button !== this.panDrag.button) {
             if (this.panDrag.moved) this.schedulePanSave(board, space, cx);
             this.panDrag = null;
-            cx.notify();
+            this.flushInteractiveNotify(cx);
             return;
           }
           const dx = (e.position.x - this.panDrag.startMouse.x) / z;
@@ -1541,9 +1930,13 @@ export default class Canvas extends View {
             this.panDrag.moved = true;
           }
           if (this.panDrag.moved) {
-            board.pan.x = Math.round(this.panDrag.origPanX + dx);
-            board.pan.y = Math.round(this.panDrag.origPanY + dy);
-            cx.notify();
+            const nextX = Math.round(this.panDrag.origPanX + dx);
+            const nextY = Math.round(this.panDrag.origPanY + dy);
+            if (nextX !== board.pan.x || nextY !== board.pan.y) {
+              board.pan.x = nextX;
+              board.pan.y = nextY;
+              this.requestInteractiveNotify(cx);
+            }
           }
         }
       })
@@ -1618,13 +2011,13 @@ export default class Canvas extends View {
           } else if (collapseOnNoMove) {
             this.selectedIds = new Set([id]);
           }
-          cx.notify();
+          this.flushInteractiveNotify(cx);
         }
         if (this.panDrag?.button === "left" && board) {
           const moved = this.panDrag.moved;
           this.panDrag = null;
           if (moved) this.schedulePanSave(board, space, cx);
-          cx.notify();
+          this.flushInteractiveNotify(cx);
         }
       })
       .on_window_mouse_up("middle", (_e, cx) => {
@@ -1632,7 +2025,7 @@ export default class Canvas extends View {
           const moved = this.panDrag.moved;
           this.panDrag = null;
           if (moved) this.schedulePanSave(board, space, cx);
-          cx.notify();
+          this.flushInteractiveNotify(cx);
         }
       })
       .on_window_mouse_up("right", (e, cx) => {
@@ -2073,10 +2466,14 @@ export default class Canvas extends View {
               dx = dy;
               dy = 0;
             }
-            board.pan.x = Math.round(board.pan.x + dx);
-            board.pan.y = Math.round(board.pan.y + dy);
-            this.schedulePanSave(board, space, cx);
-            cx.notify();
+            const nextX = Math.round(board.pan.x + dx);
+            const nextY = Math.round(board.pan.y + dy);
+            if (nextX !== board.pan.x || nextY !== board.pan.y) {
+              board.pan.x = nextX;
+              board.pan.y = nextY;
+              this.schedulePanSave(board, space, cx);
+              this.requestInteractiveNotify(cx);
+            }
           })
           .on_pinch((e, cx) => {
             if (!board || !space || !e.delta) return;
@@ -2091,8 +2488,12 @@ export default class Canvas extends View {
           .children(board ? this.renderGrid(board, t) : [])
           // Directed dependency curves (GPU paths)
           .children(edgesView.paintElements)
-          // Cards layer
-          .children(visibleCards.map((card) => this.renderCard(card, board, space, t, drag)))
+          // Cards layer (viewport-culled)
+          .children(
+            mountedCards.map((card) =>
+              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id)),
+            ),
+          )
           // Clickable edge midpoint remove buttons
           .children(edgesView.midButtons)
           // Floating batch selection bar (Shift+click multi-select)
@@ -2258,7 +2659,7 @@ export default class Canvas extends View {
                     .tooltip("Reduzir zoom (- ou Ctrl+Scroll)")
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
-                      this.setBoardZoom(board, space, cz - 0.15, null, cx);
+                      this.setBoardZoom(board, space, cz / 1.25, null, cx);
                     })
                     .child("−"),
                 )
@@ -2276,10 +2677,10 @@ export default class Canvas extends View {
                     .text_color(Math.abs(cz - 1) > 0.01 ? t.foreground : t.muted)
                     .cursor_pointer()
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .tooltip("Resetar zoom para 100% (tecla 0)")
+                    .tooltip("Ir para 100% (foca card selecionado se houver · tecla 0)")
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
-                      this.setBoardZoom(board, space, 1, null, cx);
+                      this.zoomToSelectionOrReset(board, space, cx);
                     })
                     .child(`${Math.round(cz * 100)}%`),
                 )
@@ -2298,7 +2699,7 @@ export default class Canvas extends View {
                     .tooltip("Aumentar zoom (+ ou Ctrl+Scroll)")
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
-                      this.setBoardZoom(board, space, cz + 0.15, null, cx);
+                      this.setBoardZoom(board, space, cz * 1.25, null, cx);
                     })
                     .child("+"),
                 )

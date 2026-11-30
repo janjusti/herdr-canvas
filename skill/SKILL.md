@@ -116,7 +116,7 @@ herdr-canvas delete C-03 --space <space-id>
 
 ## Positioning & Dependency Graph Guidelines
 
-Cards are `212px` wide and snap to an `8px` grid. Follow these rules so graphs
+Cards are `264px` wide and snap to an `8px` grid. Follow these rules so graphs
 and boards stay immediately readable:
 
 1. **Inspect before adding**: run `herdr-canvas list --space <id>` to avoid
@@ -124,7 +124,7 @@ and boards stay immediately readable:
 2. **Model sequential vs. parallel work explicitly**:
    - **Sequential chain**: `C-01 → C-02 → C-03` via `--after` on each step.
    - **Parallel fan-out + join**: connect one root to multiple parallel cards (`--after C-01` on each), then connect all parallel branches into a final integration/validation card (`--after C-02 --after C-03`).
-   - Finish multi-card graphs with `herdr-canvas arrange --space <id> --group-by deps` so connected flows align cleanly left-to-right (`280px` column stride: `x = 16, 296, 576…`, `32px` vertical gaps, connected components separated from standalone cards) with minimal arrow crossings.
+   - Finish multi-card graphs with `herdr-canvas arrange --space <id> --group-by deps` so connected flows align cleanly left-to-right (`340px` column stride: `x = 16, 356, 696…`, `32px` vertical gaps, connected components separated from standalone cards) with minimal arrow crossings.
 3. **Standalone boards (no dependencies)**: omit `--x`/`--y` for auto-placement,
    use `--near <CODE> --side below|right` for related items, or `--column N`
    for lanes.

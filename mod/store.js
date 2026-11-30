@@ -5,14 +5,14 @@ import { appHome, home, spaces, panes, focused, run, exec, notify, setShared, sh
 export const DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");
 const STORE_SYM = Symbol.for("herdr.canvas.store.v1");
 
-export const CARD_WIDTH = 212;
+export const CARD_WIDTH = 264;
 export const GRID_SNAP = 8;
 export const CARD_GAP_X = 28;
 export const CARD_GAP_Y = 28;
-export const FLOW_GAP_X = 68;
+export const FLOW_GAP_X = 76;
 export const FLOW_GAP_Y = 32;
 export const COMPONENT_GAP_Y = 56;
-export const MIN_ZOOM = 0.4;
+export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 1.6;
 export const DEFAULT_LOOP_MAX = 5;
 
@@ -511,40 +511,50 @@ export function hasDepPath(board, startId, targetId) {
   return false;
 }
 
-export function computeLoopNodes(board, edge) {
-  if (!board || !edge) return [];
-  const byId = new Map(board.cards.map((c) => [c.id, c]));
-  const entryId = edge.to;
-  const gateId = edge.from;
-  if (!byId.has(entryId) || !byId.has(gateId)) return [];
+const BOARD_INDEX_CACHE = new WeakMap();
 
-  const fwdAdj = new Map();
-  const revAdj = new Map();
-  for (const e of depEdges(board)) {
-    if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) continue;
-    if (!fwdAdj.has(e.from)) fwdAdj.set(e.from, []);
-    fwdAdj.get(e.from).push(e.to);
-    if (!revAdj.has(e.to)) revAdj.set(e.to, []);
-    revAdj.get(e.to).push(e.from);
+function boardIndexSignature(board) {
+  const cards = board?.cards ?? [];
+  const edges = board?.edges ?? [];
+  let sig = `${cards.length}:${edges.length}|`;
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    sig += `${c.id},${c.code},${c.status},${c.archived ? 1 : 0},${c.title?.length ?? 0},${c.body?.length ?? 0},${c.updatedAt ?? ""};`;
   }
+  sig += "|";
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    sig += `${e.id},${e.from},${e.to},${e.kind ?? ""},${e.loopId ?? ""},${e.iteration ?? 1},${e.maxIterations ?? ""},${e.passed ? 1 : 0},${e.until ?? ""},${e.history?.length ?? 0};`;
+  }
+  return sig;
+}
 
-  const walk = (start, adj) => {
-    const seen = new Set([start]);
-    const q = [start];
-    while (q.length) {
-      const u = q.shift();
-      for (const v of adj.get(u) ?? []) {
-        if (!seen.has(v)) {
-          seen.add(v);
-          q.push(v);
-        }
+function walkGraph(start, adj) {
+  const seen = new Set([start]);
+  const q = [start];
+  let head = 0;
+  while (head < q.length) {
+    const u = q[head++];
+    const next = adj.get(u);
+    if (!next) continue;
+    for (let i = 0; i < next.length; i++) {
+      const v = next[i];
+      if (!seen.has(v)) {
+        seen.add(v);
+        q.push(v);
       }
     }
-    return seen;
-  };
+  }
+  return seen;
+}
 
-  const fwd = walk(entryId, fwdAdj);
-  const bwd = walk(gateId, revAdj);
+function computeLoopNodesWithAdj(byId, fwdAdj, revAdj, edge) {
+  const entryId = edge?.to;
+  const gateId = edge?.from;
+  if (!entryId || !gateId || !byId.has(entryId) || !byId.has(gateId)) return [];
+
+  const fwd = walkGraph(entryId, fwdAdj);
+  const bwd = walkGraph(gateId, revAdj);
   const inCycle = new Set([entryId, gateId]);
   for (const id of fwd) {
     if (bwd.has(id)) inCycle.add(id);
@@ -553,10 +563,14 @@ export function computeLoopNodes(board, edge) {
   // Order cycle nodes topologically from entry -> steps -> gate.
   const dist = new Map([[entryId, 0]]);
   const q = [entryId];
-  while (q.length) {
-    const u = q.shift();
+  let head = 0;
+  while (head < q.length) {
+    const u = q[head++];
     const du = dist.get(u) ?? 0;
-    for (const v of fwdAdj.get(u) ?? []) {
+    const next = fwdAdj.get(u);
+    if (!next) continue;
+    for (let i = 0; i < next.length; i++) {
+      const v = next[i];
       if (!inCycle.has(v)) continue;
       if ((dist.get(v) ?? -1) < du + 1) {
         dist.set(v, du + 1);
@@ -577,66 +591,182 @@ export function computeLoopNodes(board, edge) {
   return orderedIds.map((id) => byId.get(id)).filter(Boolean);
 }
 
-export function computeCardLoops(board, cardId) {
-  if (!board || !cardId) return [];
-  const byId = new Map(board.cards.map((c) => [c.id, c]));
-  const deps = depEdges(board);
-  const result = [];
-  for (const edge of loopEdges(board)) {
-    const cycleCards = computeLoopNodes(board, edge);
-    const cycleIds = new Set(cycleCards.map((c) => c.id));
-    if (!cycleIds.has(cardId)) continue;
+export function getBoardGraphIndex(board) {
+  if (!board) {
+    return {
+      byId: new Map(),
+      deps: [],
+      loops: [],
+      loopNodesByEdgeId: new Map(),
+      loopsByCardId: new Map(),
+      blockersByCardId: new Map(),
+      checklistByCardId: new Map(),
+      bodyPreviewByCardId: new Map(),
+      estHeightByCardId: new Map(),
+    };
+  }
+  const sig = boardIndexSignature(board);
+  const cached = BOARD_INDEX_CACHE.get(board);
+  if (cached && cached.sig === sig) return cached.index;
+
+  const cards = board.cards ?? [];
+  const edges = boardEdges(board);
+  const byId = new Map();
+  const checklistByCardId = new Map();
+  const bodyPreviewByCardId = new Map();
+  const estHeightByCardId = new Map();
+
+  for (let i = 0; i < cards.length; i++) {
+    const c = cards[i];
+    byId.set(c.id, c);
+    checklistByCardId.set(c.id, checklistProgress(c.body));
+    const preview = cleanBodyPreview(c.body ?? "", 115);
+    bodyPreviewByCardId.set(c.id, preview);
+    const title = (c.title ?? "").trim();
+    const titleLines = Math.min(5, Math.max(1, wrapLineCount(title || "Card", 25)));
+    const bodyLines = preview ? Math.min(6, wrapLineCount(preview, 30)) : 0;
+    estHeightByCardId.set(c.id, 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0));
+  }
+
+  const deps = [];
+  const loops = [];
+  const fwdAdj = new Map();
+  const revAdj = new Map();
+  const blockersByCardId = new Map();
+
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    if (isLoopEdge(e)) {
+      loops.push(e);
+      continue;
+    }
+    deps.push(e);
+    const fromCard = byId.get(e.from);
+    const toCard = byId.get(e.to);
+    if (!fromCard || !toCard || e.from === e.to) continue;
+    let outList = fwdAdj.get(e.from);
+    if (!outList) { outList = []; fwdAdj.set(e.from, outList); }
+    outList.push(e.to);
+    let inList = revAdj.get(e.to);
+    if (!inList) { inList = []; revAdj.set(e.to, inList); }
+    inList.push(e.from);
+    if (!fromCard.archived && fromCard.status !== "done") {
+      let bl = blockersByCardId.get(e.to);
+      if (!bl) { bl = []; blockersByCardId.set(e.to, bl); }
+      bl.push(fromCard);
+    }
+  }
+
+  const loopNodesByEdgeId = new Map();
+  const loopsByCardId = new Map();
+
+  for (let i = 0; i < loops.length; i++) {
+    const edge = loops[i];
+    const cycleCards = computeLoopNodesWithAdj(byId, fwdAdj, revAdj, edge);
+    loopNodesByEdgeId.set(edge.id, cycleCards);
+    if (!cycleCards.length) continue;
     const entryCard = byId.get(edge.to);
     const gateCard = byId.get(edge.from);
     if (!entryCard || !gateCard) continue;
-    const role = cardId === entryCard.id ? "entry" : cardId === gateCard.id ? "gate" : "step";
-    const next = deps
-      .filter((e) => e.from === cardId && cycleIds.has(e.to))
-      .map((e) => byId.get(e.to)?.code)
-      .filter(Boolean);
-    const onPass = deps
-      .filter((e) => e.from === gateCard.id && !cycleIds.has(e.to))
-      .map((e) => byId.get(e.to)?.code)
-      .filter(Boolean);
-    result.push({
+    const cycleIds = new Set(cycleCards.map((c) => c.id));
+    const nodeCodes = cycleCards.map((c) => c.code);
+    const gateOut = fwdAdj.get(gateCard.id) ?? [];
+    const onPass = [];
+    for (let j = 0; j < gateOut.length; j++) {
+      if (!cycleIds.has(gateOut[j])) {
+        const code = byId.get(gateOut[j])?.code;
+        if (code) onPass.push(code);
+      }
+    }
+    const baseMeta = {
       id: edge.loopId || "L-01",
       edgeId: edge.id,
-      role,
-      nodes: cycleCards.map((c) => c.code),
+      nodes: nodeCodes,
       entry: entryCard.code,
       gate: gateCard.code,
       until: String(edge.until || "").trim(),
       iteration: Math.max(1, Number(edge.iteration) || 1),
       maxIterations: Math.max(1, Number(edge.maxIterations) || DEFAULT_LOOP_MAX),
       passed: Boolean(edge.passed || gateCard.status === "done"),
-      next,
       onPass,
       history: Array.isArray(edge.history) ? edge.history : [],
-    });
+    };
+    for (let j = 0; j < cycleCards.length; j++) {
+      const c = cycleCards[j];
+      const role = c.id === entryCard.id ? "entry" : c.id === gateCard.id ? "gate" : "step";
+      const out = fwdAdj.get(c.id) ?? [];
+      const next = [];
+      for (let k = 0; k < out.length; k++) {
+        if (cycleIds.has(out[k])) {
+          const code = byId.get(out[k])?.code;
+          if (code) next.push(code);
+        }
+      }
+      let list = loopsByCardId.get(c.id);
+      if (!list) { list = []; loopsByCardId.set(c.id, list); }
+      list.push({ ...baseMeta, role, next });
+    }
   }
-  return result;
+
+  const index = {
+    byId,
+    deps,
+    loops,
+    loopNodesByEdgeId,
+    loopsByCardId,
+    blockersByCardId,
+    checklistByCardId,
+    bodyPreviewByCardId,
+    estHeightByCardId,
+  };
+  BOARD_INDEX_CACHE.set(board, { sig, index });
+  return index;
+}
+
+export function computeLoopNodes(board, edge) {
+  if (!board || !edge) return [];
+  const idx = getBoardGraphIndex(board);
+  if (idx.loopNodesByEdgeId.has(edge.id)) {
+    return idx.loopNodesByEdgeId.get(edge.id);
+  }
+  const fwdAdj = new Map();
+  const revAdj = new Map();
+  for (const e of idx.deps) {
+    if (!idx.byId.has(e.from) || !idx.byId.has(e.to) || e.from === e.to) continue;
+    if (!fwdAdj.has(e.from)) fwdAdj.set(e.from, []);
+    fwdAdj.get(e.from).push(e.to);
+    if (!revAdj.has(e.to)) revAdj.set(e.to, []);
+    revAdj.get(e.to).push(e.from);
+  }
+  return computeLoopNodesWithAdj(idx.byId, fwdAdj, revAdj, edge);
+}
+
+export function computeCardLoops(board, cardId) {
+  if (!board || !cardId) return [];
+  return getBoardGraphIndex(board).loopsByCardId.get(cardId) ?? [];
 }
 
 export function incomingCards(board, cardId) {
   if (!board) return [];
-  const byId = new Map(board.cards.map((c) => [c.id, c]));
-  return depEdges(board)
+  const idx = getBoardGraphIndex(board);
+  return idx.deps
     .filter((e) => e.to === cardId)
-    .map((e) => byId.get(e.from))
+    .map((e) => idx.byId.get(e.from))
     .filter(Boolean);
 }
 
 export function outgoingCards(board, cardId) {
   if (!board) return [];
-  const byId = new Map(board.cards.map((c) => [c.id, c]));
-  return depEdges(board)
+  const idx = getBoardGraphIndex(board);
+  return idx.deps
     .filter((e) => e.from === cardId)
-    .map((e) => byId.get(e.to))
+    .map((e) => idx.byId.get(e.to))
     .filter(Boolean);
 }
 
 export function blockingCards(board, cardId) {
-  return incomingCards(board, cardId).filter((c) => !c.archived && c.status !== "done");
+  if (!board || !cardId) return [];
+  return getBoardGraphIndex(board).blockersByCardId.get(cardId) ?? [];
 }
 
 export function getCachedBoard(space) {
@@ -1155,14 +1285,23 @@ function wrapLineCount(text, maxChars) {
   return lines;
 }
 
+export function cleanBodyPreview(bodyText, maxChars = 115) {
+  const cleaned = String(bodyText ?? "")
+    .replace(/^\s*[-*]\s+\[[ xX]\]\s*/gm, "• ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trimEnd() + "…" : cleaned;
+}
+
 export function estimateCardHeight(card) {
   const title = (card?.title ?? "").trim();
-  const bodyText = (card?.body ?? "").trim();
-  const previewRaw = bodyText.replace(/^\s*[-*]\s+\[[ xX]\]\s*/gm, "• ").trim();
-  const preview = previewRaw.length > 125 ? previewRaw.slice(0, 125) + "…" : previewRaw;
-  const titleLines = Math.min(6, Math.max(1, wrapLineCount(title || "Card", 19)));
-  const bodyLines = preview ? Math.min(10, wrapLineCount(preview, 22)) : 0;
-  return 92 + titleLines * 20 + (bodyLines ? bodyLines * 18 + 8 : 0);
+  const preview = cleanBodyPreview(card?.body ?? "", 115);
+  const titleLines = Math.min(5, Math.max(1, wrapLineCount(title || "Card", 25)));
+  const bodyLines = preview ? Math.min(6, wrapLineCount(preview, 30)) : 0;
+  return 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0);
 }
 
 function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {

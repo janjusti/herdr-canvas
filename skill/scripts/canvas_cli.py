@@ -17,11 +17,11 @@ APP_HOME = Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config" / "
 BOARDS_DIR = APP_HOME / "data" / "canvas" / "boards"
 CARDS_DIR = APP_HOME / "data" / "canvas" / "cards"
 
-CARD_WIDTH = 212
+CARD_WIDTH = 264
 GRID_SNAP = 8
 GAP_X = 28
 GAP_Y = 28
-DAG_GAP_X = 68
+DAG_GAP_X = 76
 DAG_GAP_Y = 32
 COMPONENT_GAP_Y = 56
 VALID_TYPES = ("idea", "feature", "fix", "task", "check")
@@ -444,11 +444,14 @@ def wrap_line_count(text: str, max_chars: int) -> int:
 def estimate_height(card: dict) -> int:
     title = (card.get("title") or "").strip()
     body = (card.get("body") or "").strip()
-    preview_raw = re.sub(r"^\s*[-*]\s+\[[ xX]\]\s*", "• ", body, flags=re.MULTILINE).strip()
-    preview = preview_raw[:125] + "…" if len(preview_raw) > 125 else preview_raw
-    title_lines = min(6, max(1, wrap_line_count(title or "Card", 19)))
-    body_lines = min(10, wrap_line_count(preview, 22)) if preview else 0
-    return 92 + title_lines * 20 + (body_lines * 18 + 8 if body_lines else 0)
+    preview_raw = re.sub(r"^\s*[-*]\s+\[[ xX]\]\s*", "• ", body, flags=re.MULTILINE)
+    preview_raw = re.sub(r"\*\*([^*]+)\*\*", r"\1", preview_raw)
+    preview_raw = re.sub(r"__([^_]+)__", r"\1", preview_raw)
+    preview_raw = re.sub(r"`([^`]+)`", r"\1", preview_raw).strip()
+    preview = preview_raw[:115].rstrip() + "…" if len(preview_raw) > 115 else preview_raw
+    title_lines = min(5, max(1, wrap_line_count(title or "Card", 25)))
+    body_lines = min(6, wrap_line_count(preview, 30)) if preview else 0
+    return 88 + title_lines * 20 + (body_lines * 17 + 8 if body_lines else 0)
 
 
 def rect_overlaps(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int, pad: int = 24) -> bool:

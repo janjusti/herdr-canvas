@@ -65,26 +65,17 @@ info "Installing Herdr Canvas mod -> $HERDR_APP_HOME/mods/canvas"
 mkdir -p "$HERDR_APP_HOME/mods"
 TARGET_MOD="$HERDR_APP_HOME/mods/canvas"
 
-if [[ "$LINK_MODE" -eq 1 ]]; then
-  if [[ -L "$TARGET_MOD" ]]; then
-    rm "$TARGET_MOD"
-  elif [[ -d "$TARGET_MOD" ]]; then
-    rm -rf "$TARGET_MOD"
-  fi
-  ln -s "$SRC_DIR/mod" "$TARGET_MOD"
-  ok "Symlinked mod -> $SRC_DIR/mod"
-else
-  if [[ -L "$TARGET_MOD" ]]; then
-    rm "$TARGET_MOD"
-  fi
-  mkdir -p "$TARGET_MOD"
-  cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
-  chmod +x "$TARGET_MOD/canvas_images.py"
-  if [[ -f "$HERDR_APP_HOME/gpui-kit.d.ts" && ! -e "$TARGET_MOD/gpui-kit.d.ts" ]]; then
-    cp "$HERDR_APP_HOME/gpui-kit.d.ts" "$TARGET_MOD/gpui-kit.d.ts"
-  fi
-  ok "Installed mod files into $TARGET_MOD"
+# Always install mod into a real directory so Herdr's inotify hot-reload triggers reliably.
+if [[ -L "$TARGET_MOD" ]]; then
+  rm "$TARGET_MOD"
 fi
+mkdir -p "$TARGET_MOD"
+cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
+chmod +x "$TARGET_MOD/canvas_images.py"
+if [[ -f "$HERDR_APP_HOME/gpui-kit.d.ts" && ! -e "$TARGET_MOD/gpui-kit.d.ts" ]]; then
+  cp "$HERDR_APP_HOME/gpui-kit.d.ts" "$TARGET_MOD/gpui-kit.d.ts"
+fi
+ok "Installed mod files into $TARGET_MOD"
 
 info "Installing herdr-canvas CLI and Agent Skill"
 mkdir -p "$AGENTS_SKILLS_DIR" "$BIN_DIR"
