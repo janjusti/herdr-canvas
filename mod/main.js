@@ -1,7 +1,7 @@
 // Space Canvas panel: spatial 2D card board per space with right-drag-to-terminal references.
 import * as fs from "fs/promises";
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking, window as appWindow } from "herdr";
 import {
   CARD_WIDTH,
@@ -236,6 +236,29 @@ function addTaperedWave(glowBuckets, coreBuckets, item, phase, style) {
   }
 }
 
+function normalizeSearch(text) {
+  return String(text ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+// Code hits rank before title hits and body hits, so "#C-05" lands on that card
+// rather than on another one that merely references it.
+function searchCards(cards, query) {
+  const needle = normalizeSearch(query).trim();
+  if (!needle) return [];
+  const codeNum = (card) => Number(String(card.code).replace(/\D/g, "")) || 0;
+  const hits = [];
+  for (const card of cards) {
+    const fields = [`#${card.code}`, card.title, card.body];
+    const rank = fields.findIndex((field) => normalizeSearch(field).includes(needle));
+    if (rank >= 0) hits.push({ card, rank });
+  }
+  hits.sort((a, b) => a.rank - b.rank || codeNum(a.card) - codeNum(b.card));
+  return hits.map((hit) => hit.card);
+}
+
 const FLOW_CHANNELS = new Map();
 let flowChannelSeq = 0;
 
@@ -367,8 +390,13 @@ export default class Canvas extends View {
     this.prevCardStatuses = new Map();
     this.prevLoopPassed = new Map();
     this.unlockPulses = new Map();
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchIndex = 0;
+    this.searchInput = null;
 
     if (checking()) return;
+    this.initSearchInput();
     this.flowKey = `flow_${++flowChannelSeq}`;
     this.flowState = { edges: [], pulses: [], active: false, paused: false, wake: null };
     FLOW_CHANNELS.set(this.flowKey, this.flowState);
@@ -415,6 +443,8 @@ export default class Canvas extends View {
     this.stopBoardsWatch();
     this.titleInput?.release();
     this.bodyInput?.release();
+    this.searchInput?.release();
+    this.searchInput = null;
   }
 
   toggleFullscreen(cx) {
@@ -549,6 +579,7 @@ export default class Canvas extends View {
     this.connectDrag = null;
     this.hoveredCardId = null;
     this.hoveredEdgeId = null;
+    this.resetSearch();
     this.cardScreenHeights.clear();
     this.cardWorldHeights.clear();
     this.resetUnlockTracking();
@@ -735,6 +766,170 @@ export default class Canvas extends View {
       return;
     }
     this.setBoardZoom(board, space, 1, null, cx);
+  }
+
+  visibleCardsFor(board) {
+    return (board?.cards ?? [])
+      .filter((c) => Boolean(c.archived) === this.viewArchived)
+      .filter((c) => (this.filterType === "all" ? true : c.type === this.filterType))
+      .filter((c) => (this.viewArchived || !this.hideDone ? true : c.status !== "done"))
+      .sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
+  }
+
+  focusCard(card, board, space, cx) {
+    if (!card || !board || !space) return;
+    this.selectedIds = new Set([card.id]);
+    const zoom = Math.max(1, this.boardZoom(board));
+    const stageW = Math.max(240, this.stageSize.width || this.size.width || 368);
+    const stageH = Math.max(240, this.stageSize.height || (this.size.height - 100) || 480);
+    const worldH = this.cardWorldHeight(card, getBoardGraphIndex(board));
+    board.zoom = zoom;
+    board.pan.x = Math.round(stageW / 2 - (card.x + CARD_WIDTH / 2) * zoom);
+    board.pan.y = Math.round(stageH / 2 - (card.y + worldH / 2) * zoom);
+    this.cardScreenHeights.clear();
+    this.lastMeasuredZoom = zoom;
+    this.schedulePanSave(board, space, cx);
+    cx.notify();
+  }
+
+  initSearchInput() {
+    this.searchInput = InputState.new({ placeholder: "Buscar card..." });
+    this.searchInput.on("change", (_e, cx) => {
+      if (!this.searchOpen) return;
+      const value = this.searchInput.value();
+      if (value === this.searchQuery) return;
+      this.searchQuery = value;
+      this.searchIndex = 0;
+      this.stepSearch(0, cx);
+    });
+    this.searchInput.on("submit", (_e, cx) => this.commitSearch(cx));
+  }
+
+  searchResults() {
+    const space = spaces().find((s) => s.id === this.spaceId);
+    const board = space ? getCachedBoard(space) : null;
+    const matches = searchCards(this.visibleCardsFor(board), this.searchQuery);
+    // The board may change while the bar is open, so keep the index in range.
+    const index = Math.max(0, Math.min(this.searchIndex, matches.length - 1));
+    return { space, board, matches, index };
+  }
+
+  // Moves `delta` matches away from the current one (wrapping) and centers the camera on it.
+  stepSearch(delta, cx) {
+    const { space, board, matches, index } = this.searchResults();
+    if (matches.length) {
+      this.searchIndex = (index + delta + matches.length) % matches.length;
+      this.focusCard(matches[this.searchIndex], board, space, cx);
+    }
+    cx.notify();
+  }
+
+  openSearch(cx) {
+    if (!this.searchInput) return;
+    this.searchOpen = true;
+    this.searchQuery = "";
+    this.searchIndex = 0;
+    this.searchInput.set_value("");
+    this.searchInput.focus();
+    // The input is only mounted on the next frame, so focus it again once it exists.
+    cx.timer.after(40, () => {
+      if (this.alive && this.searchOpen) this.searchInput?.focus();
+    });
+    cx.notify();
+  }
+
+  resetSearch() {
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchIndex = 0;
+  }
+
+  closeSearch(cx) {
+    this.resetSearch();
+    this.handle?.focus();
+    cx.notify();
+  }
+
+  // Idempotent: Enter can arrive both as the input's submit and as a key down.
+  commitSearch(cx) {
+    if (!this.searchOpen) return;
+    this.stepSearch(0, cx);
+    this.closeSearch(cx);
+  }
+
+  // Keys not handled here keep propagating so the input can type them.
+  onSearchKeyDown(e, cx) {
+    const key = String(e.key ?? "").toLowerCase();
+    const mod = Boolean(e.modifiers?.control || e.modifiers?.platform);
+    if (key === "escape") this.closeSearch(cx);
+    else if (key === "enter") this.commitSearch(cx);
+    else if (key === "up" || key === "arrowup") this.stepSearch(-1, cx);
+    else if (key === "down" || key === "arrowdown") this.stepSearch(1, cx);
+    else if (mod && key === "f") this.searchInput?.focus();
+    else return;
+    cx.stop_propagation();
+  }
+
+  renderSearchBar(t, matches, index) {
+    const button = (id, label, tooltipText, enabled, onClick) =>
+      div()
+        .id(id)
+        .flex_none()
+        .size(22)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .text_size(12)
+        .text_color(enabled ? t.muted : t.dim)
+        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tooltipText)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          onClick(cx);
+        })
+        .child(label);
+    const hasMatches = matches.length > 0;
+
+    return div()
+      .absolute()
+      .top(10)
+      .left(10)
+      .right(10)
+      .flex()
+      .justify_center()
+      .child(
+        h_flex()
+          .id("canvas-search-bar")
+          .w_full()
+          .max_w(340)
+          .h(32)
+          .pl(10)
+          .pr(5)
+          .gap(4)
+          .items_center()
+          .rounded(8)
+          .border_1()
+          .border_color(t.accent)
+          .bg(withAlpha(t.popover, "f2"))
+          .shadow_sm()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("middle", (_e, cx) => cx.stop_propagation())
+          .child(svg("mods/canvas/search.svg").size(13).flex_none().text_color(t.dim))
+          .child(Input.new(this.searchInput).flex_1().min_w(0).h_full().text_size(12).text_color(t.foreground))
+          .child(
+            div()
+              .flex_none()
+              .px(3)
+              .text_size(10.5)
+              .text_color(t.muted)
+              .child(hasMatches ? `${index + 1}/${matches.length}` : "0"),
+          )
+          .child(button("canvas-search-prev", "↑", "Resultado anterior (↑)", hasMatches, (cx) => this.stepSearch(-1, cx)))
+          .child(button("canvas-search-next", "↓", "Próximo resultado (↓)", hasMatches, (cx) => this.stepSearch(1, cx)))
+          .child(button("canvas-search-close", "×", "Fechar busca (Esc)", true, (cx) => this.closeSearch(cx))),
+      );
   }
 
   cardRect(card, board, graphIndex = null) {
@@ -1374,7 +1569,7 @@ export default class Canvas extends View {
     cx.notify();
   }
 
-  renderCard(card, board, space, t, drag, graphIndex, rect) {
+  renderCard(card, board, space, t, drag, graphIndex, rect, search = null) {
     const cz = this.boardZoom(board);
     const lod = cz < 0.38 ? "overview" : cz < 0.68 ? "compact" : "full";
     const sc = (v, min = 1) => Math.max(min, Math.round(v * cz));
@@ -1391,6 +1586,8 @@ export default class Canvas extends View {
     const isConnectTarget = Boolean(connectSrc && connectSrc !== card.id && this.hoveredCardId === card.id);
     const isDone = card.status === "done";
     const isDoing = card.status === "doing";
+    const isSearchMatch = search?.activeId === card.id;
+    const isSearchDimmed = Boolean(search && !search.matchIds.has(card.id));
     const checks = graphIndex.checklistByCardId.get(card.id) ?? null;
     const blockers = !isDone ? (graphIndex.blockersByCardId.get(card.id) ?? []) : [];
     const cardLoops = graphIndex.loopsByCardId.get(card.id) ?? [];
@@ -1419,7 +1616,7 @@ export default class Canvas extends View {
       .bg(t.background)
       .border_1()
       .border_color(
-        isConnectTarget || isConnectSrc || isRightDragging || isSelected || isMoving
+        isConnectTarget || isConnectSrc || isRightDragging || isSelected || isMoving || isSearchMatch
           ? t.accent
           : isDoing
             ? withAlpha(t.working, "99")
@@ -1428,10 +1625,12 @@ export default class Canvas extends View {
               : t.border,
       )
       .when(isRightDragging, (el) => el.border_dashed().opacity(0.6))
-      .when(isDone && !isRightDragging, (el) => el.opacity(0.64))
+      .when(isDone && !isRightDragging && !isSearchMatch, (el) => el.opacity(0.64))
+      .when(isSearchDimmed, (el) => el.opacity(0.24))
       .when(isMoving, (el) => el.shadow_lg().cursor_grabbing())
       .when(Boolean(connectSrc && connectSrc !== card.id), (el) => el.cursor_pointer())
       .when(!isMoving && !connectSrc, (el) => el.shadow_sm().cursor_grab())
+      .when(isSearchMatch, (el) => el.shadow_lg())
       .when(lod !== "full", (el) =>
         el.tooltip(`#${card.code} [${meta.short} · ${isDone ? "Done" : isDoing ? "Doing" : "Todo"}] ${card.title}`),
       )
@@ -2132,10 +2331,7 @@ export default class Canvas extends View {
     if (space && board && allCards.length > 0 && !this.mdWatch && !checking()) {
       this.startWatch(space, board, cx);
     }
-    const visibleCards = baseCards
-      .filter((c) => (this.filterType === "all" ? true : c.type === this.filterType))
-      .filter((c) => (this.viewArchived || !this.hideDone ? true : c.status !== "done"))
-      .sort((a, b) => (a.z ?? 0) - (b.z ?? 0));
+    const visibleCards = this.visibleCardsFor(board);
     const visibleIdSet = new Set(visibleCards.map((c) => c.id));
     for (const id of [...this.selectedIds]) {
       if (!visibleIdSet.has(id)) this.selectedIds.delete(id);
@@ -2208,6 +2404,13 @@ export default class Canvas extends View {
       }
     }
 
+    const searchMatches = this.searchOpen ? searchCards(visibleCards, this.searchQuery) : [];
+    const searchIndex = Math.max(0, Math.min(this.searchIndex, searchMatches.length - 1));
+    const search =
+      this.searchOpen && this.searchQuery.trim()
+        ? { matchIds: new Set(searchMatches.map((c) => c.id)), activeId: searchMatches[searchIndex]?.id ?? null }
+        : null;
+
     const filterChip = (id, label, active, color, onClick) =>
       h_flex()
         .id(id)
@@ -2260,9 +2463,20 @@ export default class Canvas extends View {
       .text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
+        if (this.searchOpen) {
+          this.onSearchKeyDown(e, cx);
+          return;
+        }
         const key = String(e.key ?? "").toLowerCase();
         const mod = Boolean(e.modifiers?.control || e.modifiers?.platform);
-        if (key === "escape" && this.selectBox) {
+        const alt = Boolean(e.modifiers?.alt);
+        const wantsSearch = mod
+          ? key === "f" && !alt && !e.modifiers?.shift
+          : !alt && (e.key === "/" || e.key_char === "/");
+        if (board && space && wantsSearch) {
+          cx.stop_propagation();
+          this.openSearch(cx);
+        } else if (key === "escape" && this.selectBox) {
           this.selectedIds = new Set(this.selectBox.baseSelection);
           this.selectBox = null;
           cx.stop_propagation();
@@ -2890,6 +3104,24 @@ export default class Canvas extends View {
             .when(Boolean(board && space), (el) =>
               el.child(
                 filterChip(
+                  "flt-search",
+                  svg("mods/canvas/search.svg")
+                    .size(12)
+                    .text_color(this.searchOpen ? t.accent : t.muted),
+                  this.searchOpen,
+                  t.accent,
+                  (_e, cx) => {
+                    if (this.searchOpen) this.closeSearch(cx);
+                    else this.openSearch(cx);
+                  },
+                )
+                  .flex_none()
+                  .tooltip("Buscar card (/ ou Ctrl+F)"),
+              ),
+            )
+            .when(Boolean(board && space), (el) =>
+              el.child(
+                filterChip(
                   "flt-autoflow",
                   "Auto-flow",
                   Boolean(board.autoFlow),
@@ -3079,7 +3311,7 @@ export default class Canvas extends View {
           // Cards layer (viewport-culled)
           .children(
             mountedCards.map((card) =>
-              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id)),
+              this.renderCard(card, board, space, t, drag, graphIndex, cardRectMap.get(card.id), search),
             ),
           )
           // Clickable edge midpoint remove buttons
@@ -3489,6 +3721,10 @@ export default class Canvas extends View {
                     .child("Limpar filtros"),
                 ),
             ),
+          )
+          // Floating search bar (last stage child so it stays above cards and empty states)
+          .when(Boolean(this.searchOpen && this.searchInput), (el) =>
+            el.child(this.renderSearchBar(t, searchMatches, searchIndex)),
           ),
       )
       // Subtle footer hint

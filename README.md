@@ -56,6 +56,7 @@ cd herdr-canvas
 | Multi-seleção | `Shift + clique` (`Ctrl+A` seleciona todos, `Esc` limpa) |
 | Conectar dependência / loop | Arrastar `○→` até outro card |
 | Zoom | `Ctrl + Scroll`, pinça, `+`, `-`, `0` (100%) e `F` (Fit) |
+| Buscar card | `/` ou `Ctrl + F` (`↑`/`↓` navegam, `Enter` foca em 100%, `Esc` fecha) |
 | Colar imagem na descrição | `Ctrl + V` (ou `Ctrl + Shift + V`) dentro do editor |
 
 ## CLI (`herdr-canvas`)
