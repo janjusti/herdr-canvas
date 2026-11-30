@@ -196,6 +196,46 @@ function featheredGlowStrip(color, centerAlphaHex, widthPx, heightPx = null) {
     );
 }
 
+// Continuous wave on outgoing edges of 'doing' cards.
+const DOING_WAVE = {
+  periodMs: 1900, waveLen: 0.36, fadeIn: 0.08, fadeOut: 0.08,
+  glowAlpha: 0.28, coreAlpha: 0.94, glowMinW: 3.4, glowW: 5.2, coreMinW: 1.5, coreW: 2.3,
+};
+// One-shot "unlocked" pulse (card done / loop passed), slightly bolder than the doing wave.
+const UNLOCK_WAVE = {
+  durationMs: 1150, waveLen: 0.44, fadeIn: 0.08, fadeOut: 0.18,
+  glowAlpha: 0.36, coreAlpha: 1, glowMinW: 4.4, glowW: 6.8, coreMinW: 1.9, coreW: 2.9,
+};
+
+function isPulseLive(pulse, now) {
+  return now - pulse.startedAt < pulse.durationMs;
+}
+
+// Appends one frame (phase 0..1) of a tapered wave on item.geom into the color-keyed path buckets.
+function addTaperedWave(glowBuckets, coreBuckets, item, phase, style) {
+  const halfLen = style.waveLen / 2;
+  const center = -halfLen * 0.45 + phase * (0.96 + halfLen * 0.9);
+  const waveStart = center - halfLen;
+  const t0 = Math.max(0, waveStart);
+  const t1 = Math.min(0.96, center + halfLen);
+  if (t1 - t0 <= 0.015) return;
+
+  const env = Math.min(1, phase / style.fadeIn, (1 - phase) / style.fadeOut);
+  if (env <= 0.02) return;
+
+  const scale = Math.max(0.65, item.cz || 1);
+  const layers = [
+    [glowBuckets, style.glowAlpha, Math.max(style.glowMinW, style.glowW * scale)],
+    [coreBuckets, style.coreAlpha, Math.max(style.coreMinW, style.coreW * scale)],
+  ];
+  for (const [buckets, alpha, halfW] of layers) {
+    const color = withAlpha(item.color, alphaByteHex(alpha * env));
+    let builder = buckets.get(color);
+    if (!builder) { builder = PathBuilder.fill(); buckets.set(color, builder); }
+    builder.add_polygon(buildTaperedWavePolygon(item.geom, t0, t1, waveStart, style.waveLen, halfW, 12), true);
+  }
+}
+
 const FLOW_CHANNELS = new Map();
 let flowChannelSeq = 0;
 
@@ -208,7 +248,12 @@ class EdgeFlowLayer extends View {
     cx.spawn(async (cx) => {
       while (this.alive) {
         const st = FLOW_CHANNELS.get(this.flowKey);
-        if (!st || !st.active || st.paused || !st.edges.length || appWindow()?.visible === false) {
+        if (st?.pulses.length) {
+          const now = Date.now();
+          st.pulses = st.pulses.filter((pulse) => isPulseLive(pulse, now));
+          if (!st.pulses.length && !st.edges.length) st.active = false;
+        }
+        if (!st || !st.active || st.paused || appWindow()?.visible === false) {
           if (this.hasPainted) {
             this.hasPainted = false;
             cx.notify();
@@ -240,46 +285,22 @@ class EdgeFlowLayer extends View {
 
   render() {
     const st = FLOW_CHANNELS.get(this.flowKey);
-    if (!st || !st.active || st.paused || !st.edges.length || typeof window?.paint_path !== "function") {
+    if (!st || !st.active || st.paused || typeof window?.paint_path !== "function") {
       return div().size_full();
     }
 
-    const period = 1900;
-    const phase = (Date.now() % period) / period;
-    const waveLen = 0.36;
-    const halfLen = waveLen / 2;
-    const center = -halfLen * 0.45 + phase * (0.96 + halfLen * 0.9);
-    const waveStart = center - halfLen;
-    const t0 = Math.max(0, waveStart);
-    const t1 = Math.min(0.96, center + halfLen);
-    if (t1 - t0 <= 0.015) return div().size_full();
-
-    const env = phase < 0.08 ? phase / 0.08 : phase > 0.92 ? (1 - phase) / 0.08 : 1;
-    if (env <= 0.02) return div().size_full();
-
-    const glowAlpha = alphaByteHex(0.28 * env);
-    const coreAlpha = alphaByteHex(0.94 * env);
+    const now = Date.now();
     const glowBuckets = new Map();
     const coreBuckets = new Map();
 
-    for (let i = 0; i < st.edges.length; i++) {
-      const item = st.edges[i];
-      const g = item.geom;
-      const cz = item.cz || 1;
-      const baseColor = item.color;
-      const scale = Math.max(0.65, cz);
-      const glowHalfW = Math.max(3.4, 5.2 * scale);
-      const coreHalfW = Math.max(1.5, 2.3 * scale);
-      const glowColor = withAlpha(baseColor, glowAlpha);
-      const coreColor = withAlpha(baseColor, coreAlpha);
-
-      let gb = glowBuckets.get(glowColor);
-      if (!gb) { gb = PathBuilder.fill(); glowBuckets.set(glowColor, gb); }
-      gb.add_polygon(buildTaperedWavePolygon(g, t0, t1, waveStart, waveLen, glowHalfW, 12), true);
-
-      let cb = coreBuckets.get(coreColor);
-      if (!cb) { cb = PathBuilder.fill(); coreBuckets.set(coreColor, cb); }
-      cb.add_polygon(buildTaperedWavePolygon(g, t0, t1, waveStart, waveLen, coreHalfW, 12), true);
+    const doingPhase = (now % DOING_WAVE.periodMs) / DOING_WAVE.periodMs;
+    for (const item of st.edges) {
+      addTaperedWave(glowBuckets, coreBuckets, item, doingPhase, DOING_WAVE);
+    }
+    for (const pulse of st.pulses) {
+      if (!isPulseLive(pulse, now)) continue;
+      const phase = Math.max(0, (now - pulse.startedAt) / pulse.durationMs);
+      addTaperedWave(glowBuckets, coreBuckets, pulse, phase, UNLOCK_WAVE);
     }
 
     const paints = [];
@@ -342,10 +363,14 @@ export default class Canvas extends View {
     this.flowKey = null;
     this.flowState = null;
     this.flowLayer = null;
+    this.transitionsReady = false;
+    this.prevCardStatuses = new Map();
+    this.prevLoopPassed = new Map();
+    this.unlockPulses = new Map();
 
     if (checking()) return;
     this.flowKey = `flow_${++flowChannelSeq}`;
-    this.flowState = { edges: [], active: false, paused: false, wake: null };
+    this.flowState = { edges: [], pulses: [], active: false, paused: false, wake: null };
     FLOW_CHANNELS.set(this.flowKey, this.flowState);
     this.flowLayer = cx.new(EdgeFlowLayer, { flowKey: this.flowKey });
     if (this.isFullscreen) {
@@ -365,6 +390,7 @@ export default class Canvas extends View {
     if (this.flowState) {
       this.flowState.active = false;
       this.flowState.edges = [];
+      this.flowState.pulses = [];
       const fn = this.flowState.wake;
       this.flowState.wake = null;
       fn?.();
@@ -525,14 +551,56 @@ export default class Canvas extends View {
     this.hoveredEdgeId = null;
     this.cardScreenHeights.clear();
     this.cardWorldHeights.clear();
+    this.resetUnlockTracking();
     this.stopWatch();
     getCachedBoard(space);
     cx.spawn(async (cx) => {
       const board = await loadBoard(space);
       if (this.spaceId !== space.id) return;
+      this.transitionsReady = true;
       this.startWatch(space, board, cx);
       cx.notify();
     });
+  }
+
+  resetUnlockTracking() {
+    this.transitionsReady = false;
+    this.prevCardStatuses.clear();
+    this.prevLoopPassed.clear();
+    this.unlockPulses.clear();
+  }
+
+  // Diffs the board against the previous render, so every write path (panel, overlays, CLI) is covered.
+  // Cards and loops seen for the first time only seed the baseline.
+  trackUnlockTransitions(board, graphIndex) {
+    const now = Date.now();
+    for (const [edgeId, pulse] of this.unlockPulses) {
+      if (!isPulseLive(pulse, now)) this.unlockPulses.delete(edgeId);
+    }
+
+    const unlockedIds = new Set();
+    const statuses = new Map();
+    for (const card of board.cards ?? []) {
+      const status = card.status ?? "todo";
+      const prev = this.prevCardStatuses.get(card.id);
+      if (status === "done" && prev !== undefined && prev !== "done") unlockedIds.add(card.id);
+      statuses.set(card.id, status);
+    }
+    const loopPassed = new Map();
+    for (const edge of graphIndex.loops) {
+      const passed = Boolean(edge.passed || statuses.get(edge.from) === "done");
+      if (passed && this.prevLoopPassed.get(edge.id) === false) unlockedIds.add(edge.from);
+      loopPassed.set(edge.id, passed);
+    }
+    this.prevCardStatuses = statuses;
+    this.prevLoopPassed = loopPassed;
+
+    if (!unlockedIds.size) return;
+    for (const edge of graphIndex.deps) {
+      if (unlockedIds.has(edge.from)) {
+        this.unlockPulses.set(edge.id, { startedAt: now, durationMs: UNLOCK_WAVE.durationMs });
+      }
+    }
   }
 
   stopWatch() {
@@ -1002,6 +1070,7 @@ export default class Canvas extends View {
     const paintElements = [];
     const midButtons = [];
     const flowEdges = [];
+    const pulses = [];
     const byId = new Map(visibleCards.map((c) => [c.id, c]));
     const edges = boardEdges(board);
     const cz = this.boardZoom(board);
@@ -1129,6 +1198,8 @@ export default class Canvas extends View {
         if (fromDoing) {
           flowEdges.push({ geom, color: t.working, cz, isLoop: false });
         }
+        const pulse = this.unlockPulses.get(edge.id);
+        if (pulse) pulses.push({ ...pulse, geom, color: t.done, cz });
         const scaledStroke = Math.round(Math.max(1.1, width * Math.max(0.65, cz)) * 100) / 100;
         const sKey = `${color}|${scaledStroke}`;
         let sb = strokeBuckets.get(sKey);
@@ -1253,7 +1324,7 @@ export default class Canvas extends View {
       }
     }
 
-    return { paintElements, midButtons, flowEdges };
+    return { paintElements, midButtons, flowEdges, pulses };
   }
 
   finishConnect(space, board, fromId, toId, cx) {
@@ -2013,7 +2084,12 @@ export default class Canvas extends View {
       if (this.flowState) {
         this.flowState.active = false;
         this.flowState.edges = [];
+        this.flowState.pulses = [];
       }
+      // The fullscreen instance animates transitions meanwhile; re-seed on restore to avoid replays.
+      this.prevCardStatuses.clear();
+      this.prevLoopPassed.clear();
+      this.unlockPulses.clear();
       return v_flex()
         .id("canvas-root-paused")
         .size_full()
@@ -2110,14 +2186,18 @@ export default class Canvas extends View {
         }
       }
     }
+    if (board && this.transitionsReady && !checking()) {
+      this.trackUnlockTransitions(board, graphIndex);
+    }
     const edgesView =
       board && !checking()
         ? this.renderEdges(visibleCards, board, space, t, graphIndex, cardRectMap, stageW, stageH, isInteracting)
-        : { paintElements: [], midButtons: [], flowEdges: [] };
+        : { paintElements: [], midButtons: [], flowEdges: [], pulses: [] };
     if (this.flowState) {
       const prevActive = this.flowState.active;
       this.flowState.edges = edgesView.flowEdges ?? [];
-      this.flowState.active = this.flowState.edges.length > 0;
+      this.flowState.pulses = edgesView.pulses ?? [];
+      this.flowState.active = this.flowState.edges.length > 0 || this.flowState.pulses.length > 0;
       this.flowState.paused = isInteracting;
       if ((this.flowState.active && !this.flowState.paused) || (prevActive && !this.flowState.active)) {
         if (this.flowState.wake) {
@@ -2992,7 +3072,7 @@ export default class Canvas extends View {
           .children(board ? this.renderGrid(board, t) : [])
           // Directed dependency curves (GPU paths)
           .children(edgesView.paintElements)
-          // Animated energy pulses along outgoing edges of 'doing' cards (isolated retained child view)
+          // Animated 'doing' waves and one-shot unlock pulses on outgoing edges (isolated retained child view)
           .when(Boolean(this.flowLayer && this.flowState?.active && !isInteracting), (el) =>
             el.child(div().absolute().inset_0().child(this.flowLayer)),
           )
