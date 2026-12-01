@@ -767,7 +767,7 @@ export default class Canvas extends View {
       mod: "canvas",
       kind: "dialog",
       width: 480,
-      height: 430,
+      height: 500,
       props: { role: "loop", spaceId: space.id, edgeId: edge.id },
     });
   }

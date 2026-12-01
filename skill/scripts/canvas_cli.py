@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from collections import deque
@@ -402,8 +403,15 @@ def render_card_md(board: dict, card: dict, space: dict) -> str:
             lines.append(f"## Histórico do loop ({lp['id']})")
             for h in lp["history"]:
                 stamp = str(h.get("at") or "").replace("T", " ")[:16]
+                reopened = h.get("reopened") if isinstance(h.get("reopened"), list) else []
+                reopened_str = f" [reabertos: {', '.join(f'#{code}' for code in reopened)}]" if reopened else ""
                 reason = f": {h['reason']}" if h.get("reason") else ""
-                lines.append(f"- Iteração {h.get('iteration', 1)} → {h.get('nextIteration', 2)}" + (f" ({stamp})" if stamp else "") + reason)
+                lines.append(
+                    f"- Iteração {h.get('iteration', 1)} → {h.get('nextIteration', 2)}"
+                    + (f" ({stamp})" if stamp else "")
+                    + reopened_str
+                    + reason
+                )
             lines.append("")
     return "\n".join(lines)
 
@@ -1222,12 +1230,105 @@ def cmd_loop(args: argparse.Namespace) -> None:
     print(f"Loop {edge['loopId']}: #{gate['code']} ↺ #{entry['code']} (max={edge['maxIterations']}, until={edge.get('until')!r})")
 
 
+def _parse_code_tokens(raw_items: list[str] | None) -> list[str]:
+    tokens: list[str] = []
+    for item in raw_items or []:
+        for part in str(item).split(","):
+            tok = part.strip()
+            if tok:
+                tokens.append(tok)
+    return tokens
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card = find_card(board, args.code)
+    if not card:
+        raise SystemExit(f"Card not found: {args.code!r}")
+    deps, blocks = card_relations(board, card["id"])
+    loops = compute_card_loops(board, card["id"])
+    images = card.get("images") if isinstance(card.get("images"), list) else []
+    body = (card.get("body") or "").rstrip()
+    check_matches = re.findall(r"^\s*[-*]\s+\[([ xX])\]", body, flags=re.MULTILINE)
+    checklist = (
+        {"done": sum(1 for m in check_matches if m.lower() == "x"), "total": len(check_matches)}
+        if check_matches
+        else None
+    )
+    frame = next(
+        (
+            {"id": f.get("id"), "title": f.get("title"), "colorKey": f.get("colorKey")}
+            for f in (board.get("frames") or [])
+            if isinstance(f, dict) and card["id"] in (f.get("cardIds") or [])
+        ),
+        None,
+    )
+    payload = {
+        "space": {"id": space.get("id"), "name": space.get("name"), "folder": space.get("folder")},
+        "card": {
+            **card,
+            "agent": card.get("agent"),
+            "frame": frame,
+            "dependsOn": deps,
+            "blocks": blocks,
+            "loops": loops,
+            "images": images,
+            "checklist": checklist,
+            "mdPath": display_path(card_md_path(board, card)),
+            "ref": format_ref(board, card),
+        },
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    c = payload["card"]
+    archived_tag = " [archived]" if c.get("archived") else ""
+    print(f"#{c['code']} [{c['type']}/{c['status']}/{c.get('priority', 'med')}]{archived_tag} {c['title']}")
+    print(f"Space: {space.get('name')} ({space.get('id')})")
+    print(f"File:  {c['mdPath']}")
+    if isinstance(c.get("agent"), dict) and c["agent"].get("terminal"):
+        lbl = c["agent"].get("label") or c["agent"]["terminal"]
+        print(f"Agent: {c['agent']['terminal']} ({lbl})")
+    if frame:
+        print(f"Frame: {frame['title']}")
+    if deps:
+        print(f"Depends on: {', '.join(f'#{d}' for d in deps)}")
+    if blocks:
+        print(f"Blocks:     {', '.join(f'#{b}' for b in blocks)}")
+    if checklist:
+        print(f"Checklist:  {checklist['done']}/{checklist['total']}")
+    for lp in loops:
+        state = "passed" if lp["passed"] else f"{lp['iteration']}/{lp['maxIterations']}"
+        until = f" · until: {lp['until']}" if lp["until"] else ""
+        print(f"Loop {lp['id']} ({lp['role']} · {state}): {' -> '.join(f'#{n}' for n in lp['nodes'])} ↺ #{lp['entry']}{until}")
+        for h in lp["history"]:
+            stamp = str(h.get("at") or "").replace("T", " ")[:16]
+            reopened = h.get("reopened") if isinstance(h.get("reopened"), list) else []
+            re_str = f" [reabertos: {', '.join(f'#{code}' for code in reopened)}]" if reopened else ""
+            reason = f": {h['reason']}" if h.get("reason") else ""
+            print(f"  - Iteração {h.get('iteration', 1)} → {h.get('nextIteration', 2)}" + (f" ({stamp})" if stamp else "") + re_str + reason)
+    if images:
+        print(f"Images ({len(images)}):")
+        for im in images:
+            if isinstance(im, dict):
+                print(f"  [imagem {im.get('num', 1)}] {im.get('absPath') or im.get('relPath')}")
+    if body:
+        print()
+        print(body)
+
+
 def cmd_loop_retry(args: argparse.Namespace) -> None:
     space = resolve_space(args.space)
     board = load_board(space)
     gate = find_card(board, args.gate)
     if not gate:
         raise SystemExit(f"Gate card not found: {args.gate!r}")
+    reopen_tokens = _parse_code_tokens(getattr(args, "reopen", None))
+    only_gate = bool(getattr(args, "only_gate", False))
+    if only_gate and reopen_tokens:
+        raise SystemExit("--only-gate and --reopen cannot be combined.")
     matches = [e for e in loop_edges(board) if e.get("from") == gate["id"]]
     if args.entry:
         entry = find_card(board, args.entry)
@@ -1241,23 +1342,49 @@ def cmd_loop_retry(args: argparse.Namespace) -> None:
     max_iter = max(1, int(edge.get("maxIterations") or DEFAULT_LOOP_MAX))
     if cur_iter >= max_iter and not args.force:
         raise SystemExit(f"Loop {edge.get('loopId')} already reached max_iterations ({cur_iter}/{max_iter}). Pass --force to override.")
+
+    cycle_cards = compute_loop_nodes(board, edge)
+    if only_gate:
+        reopen_cards = [gate]
+    elif reopen_tokens:
+        seen_ids: set[str] = set()
+        reopen_cards = []
+        for tok in reopen_tokens:
+            found = find_card(board, tok)
+            if not found:
+                raise SystemExit(f"Card not found for --reopen: {tok!r}")
+            if found["id"] not in seen_ids:
+                seen_ids.add(found["id"])
+                reopen_cards.append(found)
+        if gate["id"] not in seen_ids:
+            reopen_cards.append(gate)
+    else:
+        reopen_cards = list(cycle_cards)
+
     next_iter = cur_iter + 1
     now = now_iso()
     edge["iteration"] = next_iter
     edge["passed"] = False
-    edge.setdefault("history", []).append({
+    selective = only_gate or bool(reopen_tokens)
+    hist_entry = {
         "iteration": cur_iter,
         "nextIteration": next_iter,
         "at": now,
         "reason": (args.reason or "").strip(),
-    })
-    cycle_cards = compute_loop_nodes(board, edge)
-    for c in cycle_cards:
+    }
+    if selective:
+        hist_entry["reopened"] = [c["code"] for c in reopen_cards]
+    edge.setdefault("history", []).append(hist_entry)
+
+    for c in reopen_cards:
         c["status"] = "todo"
         c["updatedAt"] = now
-    save_board_and_cards(board, space, cycle_cards)
-    reopened = ", ".join(f"#{c['code']}" for c in cycle_cards)
-    print(f"Loop {edge.get('loopId')} -> iteration {next_iter}/{max_iter}. Reopened to todo: {reopened}")
+    to_sync_by_id = {c["id"]: c for c in cycle_cards}
+    for c in reopen_cards:
+        to_sync_by_id[c["id"]] = c
+    save_board_and_cards(board, space, list(to_sync_by_id.values()))
+    reopened_str = ", ".join(f"#{c['code']}" for c in reopen_cards)
+    print(f"Loop {edge.get('loopId')} -> iteration {next_iter}/{max_iter}. Reopened to todo: {reopened_str}")
 
 
 def cmd_loop_pass(args: argparse.Namespace) -> None:
@@ -1313,8 +1440,9 @@ def cmd_attach_image(args: argparse.Namespace) -> None:
     )
     res = json.loads((proc.stdout or "{}").strip() or "{}")
     attached = res.get("images") or []
+    errors = res.get("errors") or []
     if not attached:
-        errs = "; ".join(res.get("errors") or ["No valid image attached."])
+        errs = "; ".join(errors or ["No valid image attached."])
         raise SystemExit(errs)
     images.extend(attached)
     if args.mention:
@@ -1323,8 +1451,13 @@ def cmd_attach_image(args: argparse.Namespace) -> None:
         card["body"] = f"{cur}\n{tags}".strip() if cur else tags
     card["updatedAt"] = now_iso()
     save_board_and_cards(board, space, [card])
+    if getattr(args, "json", False):
+        print(json.dumps({"card": card["code"], "attached": attached, "errors": errors}, indent=2, ensure_ascii=False))
+        return
     for im in attached:
         print(f"Attached [imagem {im['num']}] -> {im['relPath']} ({im['absPath']})")
+    for err in errors:
+        print(f"Warning: {err}", file=sys.stderr)
 
 
 def cmd_archive(args: argparse.Namespace, archived: bool = True) -> None:
@@ -1436,6 +1569,12 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(func=cmd_list)
 
+    sh = sub.add_parser("show", help="Show full metadata, loops, images, and body/checklist of a single card")
+    sh.add_argument("code", help="Card code or id (e.g. C-28)")
+    sh.add_argument("--space", help="Space id or name (default: auto-detect)")
+    sh.add_argument("--json", action="store_true")
+    sh.set_defaults(func=cmd_show)
+
     add = sub.add_parser("add", help="Create a new card on the space canvas")
     add.add_argument("--title", required=True, help="Card title")
     add.add_argument("--type", choices=VALID_TYPES, default="task")
@@ -1490,10 +1629,12 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--space")
     lp.set_defaults(func=cmd_loop)
 
-    lpr = sub.add_parser("loop-retry", help="Advance loop iteration, log reason, and reopen cycle cards to todo")
+    lpr = sub.add_parser("loop-retry", help="Advance loop iteration, log reason, and reopen cycle cards (or a subset) to todo")
     lpr.add_argument("gate", help="Gate card code (e.g. C-08)")
     lpr.add_argument("--entry", help="Specific entry card code if gate has multiple loops")
     lpr.add_argument("--reason", default="", help="Short failure reason recorded in the loop log")
+    lpr.add_argument("--reopen", action="append", help="Reopen only these card code(s) plus the gate (comma-separated or repeatable, e.g. --reopen C-02,C-04)")
+    lpr.add_argument("--only-gate", action="store_true", help="Reopen only the gate card to todo, keeping other cycle cards as-is")
     lpr.add_argument("--force", action="store_true", help="Allow exceeding max_iterations")
     lpr.add_argument("--space")
     lpr.set_defaults(func=cmd_loop_retry)
@@ -1517,10 +1658,11 @@ def build_parser() -> argparse.ArgumentParser:
     arr.add_argument("--archived", action="store_true", help="Arrange archived cards instead of active cards")
     arr.set_defaults(func=cmd_arrange)
 
-    att = sub.add_parser("attach-image", help="Attach image file(s) alongside the space's canvas cards")
+    att = sub.add_parser("attach-image", help="Attach one or more image files alongside the space's canvas cards")
     att.add_argument("code", help="Card code (e.g. C-01)")
-    att.add_argument("paths", nargs="+", help="Image file path(s) to copy into ~/.config/herdr-app/data/canvas/cards/<space>/refs/")
+    att.add_argument("paths", nargs="+", help="One or more image file paths to copy into ~/.config/herdr-app/data/canvas/cards/<space>/refs/")
     att.add_argument("--mention", action="store_true", help="Append [imagem N] tag(s) to the card body")
+    att.add_argument("--json", action="store_true")
     att.add_argument("--space")
     att.set_defaults(func=cmd_attach_image)
 

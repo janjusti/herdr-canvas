@@ -26,6 +26,8 @@ Run `herdr-canvas` (or `python3 ~/.agents/skills/herdr-canvas/scripts/canvas_cli
 herdr-canvas spaces
 herdr-canvas list
 herdr-canvas list --space <space-id-or-name> --json
+herdr-canvas show C-01 --space <space-id>         # metadata + full body/checklist + loops + images
+herdr-canvas show C-01 --space <space-id> --json
 ```
 
 When `--space` is omitted, the CLI picks the space matching `$PWD` (excluding
@@ -79,6 +81,9 @@ herdr-canvas disconnect C-02 --all --space <space-id>
 herdr-canvas loop C-08 C-06 --until "Testes E2E e lint verdes" --max 5 --space <space-id>
 # On failed check: increments iteration, appends log at bottom of .md, reopens cycle cards to todo
 herdr-canvas loop-retry C-08 --reason "Falhou teste de contrato" --space <space-id>
+# Selective reopen (keeps other parallel done cards untouched; gate is always reopened):
+herdr-canvas loop-retry C-08 --reopen C-06,C-07 --reason "Ajuste só em backend/frontend" --space <space-id>
+herdr-canvas loop-retry C-08 --only-gate --reason "Reexecutar apenas o gate" --space <space-id>
 # On passed check: marks gate done and satisfies loop
 herdr-canvas loop-pass C-08 --space <space-id>
 ```
@@ -95,7 +100,7 @@ Visual semantics on the Canvas:
 herdr-canvas update C-01 --space <space-id> --status doing
 herdr-canvas update C-01 --space <space-id> --check "Validação"
 herdr-canvas update C-01 --space <space-id> --append "Concluído." --status done
-herdr-canvas attach-image C-01 /path/to/shot.png --mention --space <space-id>
+herdr-canvas attach-image C-01 /path/to/shot1.png /path/to/shot2.png --mention --space <space-id>
 ```
 
 Cards may reference screenshots/images as `[imagem N]` in their Markdown body; the actual files live right alongside the cards under `~/.config/herdr-app/data/canvas/cards/<spaceSlug>/refs/` and their exact paths are listed under `<!-- canvas-images -->` at the bottom of the card's `.md` file.

@@ -73,6 +73,18 @@ export const FLOW_TEMPLATES = [
     loop: { gate: 3, entry: 0, until: "Fluxo integrado validado", maxIterations: 5 },
   },
   {
+    id: "parallel-round-check",
+    label: "3 Tasks paralelas → Gate (Loop)",
+    cards: [
+      { type: "task", title: "Trilha A", col: 0 },
+      { type: "task", title: "Trilha B", col: 0 },
+      { type: "task", title: "Trilha C", col: 0 },
+      { type: "check", title: "Gate QA + Revisão", col: 1 },
+    ],
+    deps: [[0, 3], [1, 3], [2, 3]],
+    loop: { gate: 3, entry: 0, until: "Gate QA e revisão aprovados", maxIterations: 5 },
+  },
+  {
     id: "idea-feature-task",
     label: "Idea → Feature → Task",
     cards: [
@@ -582,8 +594,11 @@ export function renderCardMarkdown(board, card, space) {
       lines.push(`## Histórico do loop (${lp.id})`);
       for (const h of lp.history) {
         const stamp = String(h.at || "").replace("T", " ").slice(0, 16);
+        const reopened = Array.isArray(h.reopened) && h.reopened.length
+          ? ` [reabertos: ${h.reopened.map((c) => `#${c}`).join(", ")}]`
+          : "";
         const reason = h.reason ? `: ${h.reason}` : "";
-        lines.push(`- Iteração ${h.iteration} → ${h.nextIteration}${stamp ? ` (${stamp})` : ""}${reason}`);
+        lines.push(`- Iteração ${h.iteration} → ${h.nextIteration}${stamp ? ` (${stamp})` : ""}${reopened}${reason}`);
       }
       lines.push("");
     }
@@ -1577,7 +1592,7 @@ export async function updateLoopEdge(space, edgeId, patch) {
   return edge;
 }
 
-export async function retryLoop(space, edgeId, reason = "") {
+export async function retryLoop(space, edgeId, reason = "", options = {}) {
   const board = getCachedBoard(space);
   const edge = board ? boardEdges(board).find((e) => e.id === edgeId) : null;
   if (!board || !edge || !isLoopEdge(edge)) return null;
@@ -1588,28 +1603,53 @@ export async function retryLoop(space, edgeId, reason = "") {
   const now = new Date().toISOString();
   edge.iteration = nextIter;
   edge.passed = false;
+
+  const cycleCards = computeLoopNodes(board, edge);
+  const gateCard = board.cards.find((c) => c.id === edge.from) ?? null;
+  const onlyGate = Boolean(options?.onlyGate);
+  const explicitIds = options?.reopenIds ? new Set(options.reopenIds) : null;
+  let reopenCards;
+  let selective = false;
+  if (onlyGate && gateCard) {
+    reopenCards = [gateCard];
+    selective = true;
+  } else if (explicitIds && explicitIds.size > 0) {
+    if (gateCard) explicitIds.add(gateCard.id);
+    reopenCards = board.cards.filter((c) => explicitIds.has(c.id));
+    selective = reopenCards.length !== cycleCards.length || reopenCards.some((c) => !cycleCards.includes(c));
+  } else {
+    reopenCards = cycleCards;
+  }
+
   if (!Array.isArray(edge.history)) edge.history = [];
-  edge.history.push({
+  const histEntry = {
     iteration: prevIter,
     nextIteration: nextIter,
     at: now,
     reason: String(reason ?? "").trim(),
-  });
-  const cycleCards = computeLoopNodes(board, edge);
-  for (const c of cycleCards) {
+  };
+  if (selective) {
+    histEntry.reopened = reopenCards.map((c) => c.code);
+  }
+  edge.history.push(histEntry);
+
+  for (const c of reopenCards) {
     c.status = "todo";
     c.updatedAt = now;
   }
+  const toSync = new Map();
+  for (const c of cycleCards) toSync.set(c.id, c);
+  for (const c of reopenCards) toSync.set(c.id, c);
   wakeStoreListeners();
   await Promise.all([
     saveBoard(board, space),
-    ...cycleCards.map((c) => syncCardMarkdown(board, c, space)),
+    ...[...toSync.values()].map((c) => syncCardMarkdown(board, c, space)),
   ]);
   return {
     iteration: nextIter,
     maxIterations,
     reachedLimit: nextIter >= maxIterations,
-    reopened: cycleCards.map((c) => c.code),
+    reopened: reopenCards.map((c) => c.code),
   };
 }
 

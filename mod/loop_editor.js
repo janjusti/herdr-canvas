@@ -17,6 +17,7 @@ import {
 export function initLoopEditor(view, p, cx) {
   const board = getBoardById(p.spaceId);
   const edge = board ? boardEdges(board).find((e) => e.id === p.edgeId) : null;
+  const cycleNodes = board && edge ? computeLoopNodes(board, edge) : [];
   view.lp = {
     spaceId: p.spaceId,
     edgeId: p.edgeId,
@@ -24,6 +25,7 @@ export function initLoopEditor(view, p, cx) {
     maxIterations: Math.max(1, Number(edge?.maxIterations) || DEFAULT_LOOP_MAX),
     iteration: Math.max(1, Number(edge?.iteration) || 1),
     reason: "",
+    reopenIds: new Set(cycleNodes.map((c) => c.id)),
     focusField: "until",
   };
 
@@ -291,23 +293,112 @@ export function renderLoopEditor(view, p) {
             .cursor_text()
             .child(Input.new(view.bodyInput).w_full().text_size(11.8).text_color(t.foreground)),
         )
+        .when(cycleNodes.length > 1, (box) =>
+          box.child(
+            v_flex()
+              .gap(4)
+              .pt(2)
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(8)
+                  .child(div().text_size(10.5).text_color(t.dim).child("Reabrir na nova iteração"))
+                  .child(div().flex_1())
+                  .child(
+                    div()
+                      .id("lp-reopen-all")
+                      .text_size(10.5)
+                      .text_color(t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_click((_e, cx) => {
+                        lp.reopenIds = new Set(cycleNodes.map((c) => c.id));
+                        cx.notify();
+                      })
+                      .child("Todos"),
+                  )
+                  .child(
+                    div()
+                      .id("lp-reopen-gate")
+                      .text_size(10.5)
+                      .text_color(t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_click((_e, cx) => {
+                        lp.reopenIds = new Set(gateCard ? [gateCard.id] : []);
+                        cx.notify();
+                      })
+                      .child("Só gate"),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .gap(5)
+                  .flex_wrap()
+                  .children(
+                    cycleNodes.map((node) => {
+                      const isGate = node.id === gateCard?.id;
+                      const checked = isGate || lp.reopenIds.has(node.id);
+                      const chipColor = isGate ? (t.ansi5 ?? t.accent) : t.accent;
+                      return h_flex()
+                        .id(`lp-reopen-${node.id}`)
+                        .h(22)
+                        .px(7)
+                        .items_center()
+                        .rounded(5)
+                        .border_1()
+                        .border_color(checked ? chipColor : t.border)
+                        .bg(checked ? withAlpha(chipColor, "22") : t.popover)
+                        .text_size(10.5)
+                        .font_medium()
+                        .text_color(checked ? chipColor : t.dim)
+                        .when(!isGate, (el) =>
+                          el
+                            .cursor_pointer()
+                            .hover((s) => s.bg(checked ? withAlpha(chipColor, "30") : t.hover))
+                            .on_click((_e, cx) => {
+                              if (lp.reopenIds.has(node.id)) lp.reopenIds.delete(node.id);
+                              else lp.reopenIds.add(node.id);
+                              cx.notify();
+                            }),
+                        )
+                        .tooltip(
+                          isGate
+                            ? `#${node.code} (gate sempre reaberto)`
+                            : `${checked ? "Reabrir" : "Manter status atual de"} #${node.code}: ${node.title}`,
+                        )
+                        .child(`${checked ? "✓ " : ""}#${node.code}${isGate ? " gate" : ""}`);
+                    }),
+                  ),
+              ),
+          ),
+        )
         .child(
           h_flex()
             .gap(8)
             .pt(2)
             .child(
-              btn("lp-retry", "↻ Nova iteração (reabrir p/ Todo)", "normal", (_e, cx) => {
+              btn("lp-retry", "↻ Nova iteração", "normal", (_e, cx) => {
                 if (!space) return;
                 const reason = (view.bodyInput?.value() ?? lp.reason ?? "").trim();
                 const until = (view.titleInput?.value() ?? lp.until ?? "").trim();
+                const selectedIds = new Set(lp.reopenIds);
+                if (gateCard) selectedIds.add(gateCard.id);
+                const retryOpts =
+                  selectedIds.size === 1 && gateCard && selectedIds.has(gateCard.id)
+                    ? { onlyGate: true }
+                    : { reopenIds: [...selectedIds] };
                 cx.spawn(async () => {
                   await updateLoopEdge(space, lp.edgeId, { until, maxIterations: lp.maxIterations });
-                  const res = await retryLoop(space, lp.edgeId, reason);
+                  const res = await retryLoop(space, lp.edgeId, reason, retryOpts);
+                  const reopenedList = res?.reopened?.length
+                    ? res.reopened.map((c) => `#${c}`).join(", ")
+                    : "ciclo";
                   notify({
                     title: res?.reachedLimit
                       ? `Loop ${edge.loopId}: limite (${res.maxIterations}) atingido`
                       : `Loop ${edge.loopId}: iteração ${res?.iteration}/${res?.maxIterations}`,
-                    body: "Cards do ciclo reabertos para Todo",
+                    body: `Reabertos p/ Todo: ${reopenedList}`,
                     level: res?.reachedLimit ? "warning" : "info",
                     timeout: 2400,
                   });
@@ -348,7 +439,7 @@ export function renderLoopEditor(view, p) {
                 .text_size(10.5)
                 .text_color(t.muted)
                 .child(
-                  `• Iteração ${h.iteration} → ${h.nextIteration}${h.reason ? `: ${h.reason}` : ""}`,
+                  `• Iteração ${h.iteration} → ${h.nextIteration}${Array.isArray(h.reopened) && h.reopened.length ? ` [${h.reopened.map((c) => `#${c}`).join(", ")}]` : ""}${h.reason ? `: ${h.reason}` : ""}`,
                 ),
             ),
           ),
