@@ -1,33 +1,37 @@
 ---
 name: herdr-canvas
 description: >-
-  Create, connect, update, arrange, and track task, feature, fix, and idea cards
-  with directed dependencies on the user's Herdr Canvas panel for a space. Use
-  when asked to put tasks, dependency graphs, or plans on the Herdr canvas,
-  track work visually in Herdr, update card status/checklists, or when a prompt
-  includes a `[herdr-canvas-skill ...]` or `[card #C-XX ...]` reference.
+  Create, connect, group (frames), loop (check gates), link to live agent
+  terminals, update, arrange, and track task, feature, fix, check, and idea
+  cards with directed dependencies on the user's Herdr Canvas panel for a space.
+  Use when asked to put tasks, dependency graphs, validation loops, grouped
+  phases, or plans on the Herdr canvas, track work visually in Herdr, update
+  card status/checklists, or when a prompt includes a `[herdr-canvas-skill ...]`
+  or `[card #C-XX ...]` reference.
 ---
 
 # Herdr Canvas
 
-Manage spatial cards and directed dependency arrows (`A → B`) on the user's
-Herdr **Canvas** side panel. Changes written by the CLI reload live in Herdr
-within milliseconds and sync to Markdown files under
-`~/.config/herdr-app/data/canvas/cards/` (including `depends_on` and `blocks`
-frontmatter fields).
+Manage spatial cards, directed dependency arrows (`A → B`), cyclic validation
+loops (`gate ↺ entry`), named frames (card groups), and live agent links on the
+user's Herdr **Canvas** side panel. Changes written by the CLI reload live in
+Herdr within milliseconds and sync to Markdown files under
+`~/.config/herdr-app/data/canvas/cards/` (including `depends_on`, `blocks`,
+`loops`, and `agent` frontmatter fields).
 
 ## CLI
 
 Run `herdr-canvas` (or `python3 ~/.agents/skills/herdr-canvas/scripts/canvas_cli.py`).
 
-### Inspect spaces, cards, and dependencies
+### Inspect spaces, cards, loops, and frames
 
 ```bash
 herdr-canvas spaces
-herdr-canvas list
+herdr-canvas list                                  # cards, deps, loops, frames, and linked agents
 herdr-canvas list --space <space-id-or-name> --json
-herdr-canvas show C-01 --space <space-id>         # metadata + full body/checklist + loops + images
+herdr-canvas show C-01 --space <space-id>          # metadata + full body/checklist + loops + frame + images
 herdr-canvas show C-01 --space <space-id> --json
+herdr-canvas frames --space <space-id>             # list named frames and their member cards
 ```
 
 When `--space` is omitted, the CLI picks the space matching `$PWD` (excluding
@@ -35,42 +39,43 @@ When `--space` is omitted, the CLI picks the space matching `$PWD` (excluding
 `[herdr-canvas-skill · space: "<name>" (<space-id>) ...]` reference, pass
 `--space <space-id>` explicitly so cards land on the exact board they see.
 
-### Create cards (with optional dependencies)
+### Create cards (with dependencies and optional frame)
 
 ```bash
-# Root prerequisite card
+# Root prerequisite card (optionally placed straight into a named frame)
 herdr-canvas add \
   --space <space-id> \
   --type feature \
   --status doing \
   --priority high \
+  --frame "Fase 1: API" \
   --title "Definir contrato da API" \
   --body "Schema OpenAPI e endpoints base.\n- [x] Rotas\n- [ ] Validação"
 
 # Parallel dependent cards (automatically connects C-01 -> new card and places to the right)
-herdr-canvas add --space <space-id> --type task --after C-01 \
+herdr-canvas add --space <space-id> --type task --after C-01 --frame "Fase 1: API" \
   --title "Implementar backend" \
   --body "Handlers e persistência."
 
-herdr-canvas add --space <space-id> --type task --after C-01 \
+herdr-canvas add --space <space-id> --type task --after C-01 --frame "Fase 1: API" \
   --title "Implementar frontend" \
   --body "Tela e integração HTTP."
 
-# Join / fan-in card waiting on BOTH parallel branches
-herdr-canvas add --space <space-id> --type task --after C-02 --after C-03 \
-  --title "Testes end-to-end e release" \
-  --body "Validar fluxo completo integrado."
+# Quality gate / validation card waiting on BOTH parallel branches
+herdr-canvas add --space <space-id> --type check --after C-02 --after C-03 --frame "Fase 1: API" \
+  --title "Gate QA + E2E" \
+  --body "Validar fluxo completo integrado.\n- [ ] Lint e typecheck\n- [ ] Testes E2E"
 ```
 
 Valid values:
-- `--type`: `idea` | `feature` | `fix` | `task` | `check` (use `check` for deterministic quality gates / validation steps)
+- `--type`: `idea` | `feature` | `fix` | `task` | `check` (use `check` for quality gates, test suites, lint, or review checkpoints)
 - `--status`: `todo` | `doing` | `done`
 - `--priority`: `low` | `med` | `high`
 
-### Connect, disconnect, and cyclic loops
+### Connect, disconnect, and cyclic validation loops
 
 Direction `FROM → TO` means **`FROM` must finish before `TO`** (`TO` depends on `FROM`).
-For cyclic review/test loops (`entry → ... → gate ↺ entry` until a condition passes):
+For cyclic review/test/fix loops (`entry → ... → gate ↺ entry` until an objective condition passes):
 
 ```bash
 herdr-canvas connect C-01 C-02 --space <space-id>
@@ -78,14 +83,14 @@ herdr-canvas disconnect C-01 C-02 --space <space-id>
 herdr-canvas disconnect C-02 --all --space <space-id>
 
 # Create/update a loop back-edge from gate -> entry (default max_iterations: 5)
-herdr-canvas loop C-08 C-06 --until "Testes E2E e lint verdes" --max 5 --space <space-id>
+herdr-canvas loop C-04 C-02 --until "Testes E2E e lint verdes" --max 5 --space <space-id>
 # On failed check: increments iteration, appends log at bottom of .md, reopens cycle cards to todo
-herdr-canvas loop-retry C-08 --reason "Falhou teste de contrato" --space <space-id>
-# Selective reopen (keeps other parallel done cards untouched; gate is always reopened):
-herdr-canvas loop-retry C-08 --reopen C-06,C-07 --reason "Ajuste só em backend/frontend" --space <space-id>
-herdr-canvas loop-retry C-08 --only-gate --reason "Reexecutar apenas o gate" --space <space-id>
-# On passed check: marks gate done and satisfies loop
-herdr-canvas loop-pass C-08 --space <space-id>
+herdr-canvas loop-retry C-04 --reason "Falhou teste de contrato" --space <space-id>
+# Selective reopen (keeps passing parallel branches done; gate is always reopened):
+herdr-canvas loop-retry C-04 --reopen C-02 --reason "Ajuste pontual no backend" --space <space-id>
+herdr-canvas loop-retry C-04 --only-gate --reason "Reexecutar apenas o gate" --space <space-id>
+# On passed check: marks gate done and satisfies the loop
+herdr-canvas loop-pass C-04 --space <space-id>
 ```
 
 Loop metadata is synced into each cycle card's Markdown frontmatter under `loops:` (`role: entry | step | gate`, `nodes`, `until`, `iteration`, `max_iterations`, `on_fail`/`on_pass`), with retry history appended at the bottom under `<!-- canvas-loop-log -->`.
@@ -93,8 +98,31 @@ Loop metadata is synced into each cycle card's Markdown frontmatter under `loops
 Visual semantics on the Canvas:
 - Arrows turn **green** once the prerequisite card is marked `done` (unblocked).
 - Dependent cards with unfinished prerequisites display a `← #C-XX` waiting badge.
+- Loop back-edges render as a color-gradient top arc with iteration counter (`1/5`) and `until` badge.
 
-### Update progress, checklists, and status
+### Group cards into named frames
+
+Frames render a tinted auto-wrapping area behind their member cards with a
+draggable title pill so the user can read phases/tracks at a glance and drag an
+entire block together. A card belongs to at most one frame; frames left empty
+are removed automatically.
+
+```bash
+# Group existing cards into a named frame (colors: accent, blue, green, purple, cyan, red)
+herdr-canvas frame C-01 C-02 C-03 C-04 --title "Fase 1: API" --color blue --space <space-id>
+# List frames in the space
+herdr-canvas frames --space <space-id>
+# Rename, recolor, add/remove cards, or replace members
+herdr-canvas frame-update "Fase 1: API" --color green --add C-05 --space <space-id>
+herdr-canvas frame-update "Fase 1: API" --remove C-05 --space <space-id>
+# Ungroup a frame without deleting its cards
+herdr-canvas unframe "Fase 1: API" --space <space-id>
+```
+
+You can also pass `--frame "<title>"` directly on `herdr-canvas add` to append
+new cards to an existing frame (or create it automatically on the first card).
+
+### Update progress, checklists, and images
 
 ```bash
 herdr-canvas update C-01 --space <space-id> --status doing
@@ -107,7 +135,7 @@ Cards may reference screenshots/images as `[imagem N]` in their Markdown body; t
 
 ### Link cards to agent terminals
 
-A linked card shows a live pill on the Canvas (working, needs you, idle, or
+A linked card shows a live pill on the Canvas (`working`, needs you, idle, or
 closed); clicking it focuses that terminal. Dragging a card onto a terminal
 links it automatically.
 
@@ -121,11 +149,12 @@ Pass a terminal address (`t7`, or `machine/t7`), not its name. The link is
 stored as `agent: <terminal>` in the card's frontmatter and as `agent` in
 `list --json`.
 
-### Move, arrange, and delete
+### Move, arrange, archive, and delete
 
 ```bash
 herdr-canvas move C-02 --space <space-id> --x 276 --y 16
 herdr-canvas arrange --space <space-id> --group-by deps    # topological left->right layers
+herdr-canvas arrange --space <space-id> --group-by frame   # one lane per named frame
 herdr-canvas arrange --space <space-id> --group-by status
 herdr-canvas arrange --space <space-id> --group-by type
 herdr-canvas arrange --space <space-id>                    # auto: deps if edges exist, else grid
@@ -135,26 +164,44 @@ herdr-canvas list --space <space-id> --archived            # list archived cards
 herdr-canvas delete C-03 --space <space-id>
 ```
 
-## Positioning & Dependency Graph Guidelines
+## Modeling & Layout Guidelines (Best Practices)
 
-Cards are `264px` wide and snap to an `8px` grid. Follow these rules so graphs
-and boards stay immediately readable:
+Cards are `264px` wide and snap to an `8px` grid. Prefer rich, structured boards
+over flat card dumps:
 
-1. **Inspect before adding**: run `herdr-canvas list --space <id>` to avoid
-   duplicates and learn existing codes and coordinates.
+1. **Inspect before adding**: run `herdr-canvas list --space <id>` to see
+   existing cards, dependencies, loops, and frames so you avoid duplicates and
+   attach new work cleanly to the existing board.
 2. **Model sequential vs. parallel work explicitly**:
    - **Sequential chain**: `C-01 → C-02 → C-03` via `--after` on each step.
-   - **Parallel fan-out + join**: connect one root to multiple parallel cards (`--after C-01` on each), then connect all parallel branches into a final integration/validation card (`--after C-02 --after C-03`).
-   - Finish multi-card graphs with `herdr-canvas arrange --space <id> --group-by deps` so connected flows align cleanly left-to-right (`340px` column stride: `x = 16, 356, 696…`, `32px` vertical gaps, connected components separated from standalone cards) with minimal arrow crossings.
-3. **Standalone boards (no dependencies)**: omit `--x`/`--y` for auto-placement,
-   use `--near <CODE> --side below|right` for related items, or `--column N`
-   for lanes.
-4. **Keep cards scannable**: concise title (<= 60 chars), brief body, and
+   - **Parallel fan-out + join**: connect one root to multiple parallel cards (`--after C-01` on each), then join all parallel branches into a `--type check` validation card (`--after C-02 --after C-03`).
+3. **Default to `check` gates + cyclic loops for verifiable work**:
+   - Whenever a task, fix, or feature ends in tests, lint, build, QA, or visual review, add a `--type check` card at the end of the flow and close the cycle with `herdr-canvas loop <gate> <entry> --until "<objective exit condition>"`.
+   - Common idiomatic patterns: `Task → Check (Loop)`, `Fix → Check (Loop)`, `Feature → 2-3 Parallel Tasks → Check (Loop)`.
+   - Only omit a loop for purely exploratory/non-iterative work (e.g., `Idea → Feature → Task` discovery).
+4. **Group multi-phase or multi-track boards with named frames**:
+   - Whenever a board has 2+ distinct phases, epics, modules, or parallel workstreams (typically 4+ cards), group each cohesive cluster into a named frame (`--frame "<name>"` or `herdr-canvas frame ... --title "<name>" --color <color>`).
+   - Use distinct colors across neighboring frames (`blue`, `green`, `purple`, `cyan`, `accent`, `red`) and frame cohesive connected sub-flows together so `arrange --group-by deps` keeps each frame compact and non-overlapping.
+5. **Finish with `arrange`**:
+   - Run `herdr-canvas arrange --space <id> --group-by deps` after building or editing multi-card graphs so flows align cleanly left-to-right with headroom for loop arcs and frame titles.
+   - For standalone boards organized by topic without edges, use `--group-by frame` (if framed) or `--near <CODE> --side below|right`.
+6. **Keep cards scannable**: concise title (<= 60 chars), brief body, and
    `- [ ]` checklists for multi-step cards so progress shows as `☑ done/total`.
 
 ## Tracking Workflow for Agents
 
-1. Create the dependency graph with `--status todo` (and `--status doing` for active work).
-   When you or a helper agent picks up a card, `assign` it to that terminal.
-2. As prerequisites finish, mark them `--status done` — outgoing arrows turn green and unblock downstream tasks visually.
-3. Tick checklist items with `--check "<substring>"` as milestones complete.
+1. **Plan & frame**: build the dependency graph with `--status todo` (and
+   `--status doing` for active work), add `--type check` + `loop` on verifiable
+   deliverables, and group phases/tracks into named frames.
+2. **Claim active work**: when you (or a helper agent) pick up a card, mark it
+   `--status doing` and run `herdr-canvas assign <CODE> "$HC_TERMINAL_ID"` (or
+   the helper's terminal address) so its live status pill appears on the Canvas.
+3. **Track milestones live**: tick checklist items with `--check "<substring>"`
+   and mark finished cards `--status done` so outgoing arrows turn green and
+   unblock downstream cards visually.
+4. **Use loop commands at gates (never just flip status manually)**:
+   - If validation fails, run `herdr-canvas loop-retry <GATE> --reason "<what failed>"` — in parallel fan-ins, pass `--reopen <ONLY_FAILING_CARDS>` so already-passing sibling tasks stay `done`, or `--only-gate` to re-run just the check.
+   - Once the `--until` condition is satisfied, close the cycle with `herdr-canvas loop-pass <GATE>`.
+5. **Keep boards fresh**: when past deliveries are completely finished and no
+   longer needed on the active canvas, offer or use `herdr-canvas archive` to
+   move them into `Arquivados`.

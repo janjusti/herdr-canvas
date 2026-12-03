@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -25,9 +26,30 @@ GAP_Y = 28
 DAG_GAP_X = 76
 DAG_GAP_Y = 32
 COMPONENT_GAP_Y = 56
+FRAME_COMPONENT_GAP_Y = 96
 VALID_TYPES = ("idea", "feature", "fix", "task", "check")
 VALID_STATUSES = ("todo", "doing", "done")
 VALID_PRIORITIES = ("low", "med", "high")
+VALID_FRAME_COLORS = ("accent", "ansi4", "ansi2", "ansi5", "ansi6", "ansi1")
+FRAME_COLOR_ALIASES = {
+    "accent": "accent",
+    "blue": "ansi4",
+    "azul": "ansi4",
+    "ansi4": "ansi4",
+    "green": "ansi2",
+    "verde": "ansi2",
+    "ansi2": "ansi2",
+    "purple": "ansi5",
+    "violet": "ansi5",
+    "roxo": "ansi5",
+    "ansi5": "ansi5",
+    "cyan": "ansi6",
+    "ciano": "ansi6",
+    "ansi6": "ansi6",
+    "red": "ansi1",
+    "vermelho": "ansi1",
+    "ansi1": "ansi1",
+}
 DEFAULT_LOOP_MAX = 5
 
 
@@ -173,6 +195,7 @@ def default_board(space: dict) -> dict:
         "autoFlow": False,
         "cards": [],
         "edges": [],
+        "frames": [],
     }
 
 
@@ -195,6 +218,7 @@ def load_board(space: dict) -> dict:
         "autoFlow": bool(data.get("autoFlow", False)),
         "cards": data.get("cards") if isinstance(data.get("cards"), list) else [],
         "edges": data.get("edges") if isinstance(data.get("edges"), list) else [],
+        "frames": data.get("frames") if isinstance(data.get("frames"), list) else [],
     }
     if not board.get("spaceSlug"):
         board["spaceSlug"] = base["spaceSlug"]
@@ -215,6 +239,115 @@ def dep_edges(board: dict) -> list[dict]:
 
 def loop_edges(board: dict) -> list[dict]:
     return [e for e in board["edges"] if is_loop_edge(e)]
+
+
+def board_frames(board: dict) -> list[dict]:
+    if not isinstance(board.get("frames"), list):
+        board["frames"] = []
+    return board["frames"]
+
+
+def resolve_frame_color(raw: str | None, fallback: str | None = None) -> str:
+    if not raw:
+        return fallback or VALID_FRAME_COLORS[0]
+    key = FRAME_COLOR_ALIASES.get(str(raw).strip().lower())
+    if not key:
+        opts = ", ".join(("accent", "blue", "green", "purple", "cyan", "red"))
+        raise SystemExit(f"Invalid frame color: {raw!r}. Use one of: {opts} (or ansi1..ansi6).")
+    return key
+
+
+def card_frame(board: dict, card_id: str) -> dict | None:
+    for f in board_frames(board):
+        if isinstance(f, dict) and card_id in (f.get("cardIds") or []):
+            return {"id": f.get("id"), "title": f.get("title"), "colorKey": f.get("colorKey")}
+    return None
+
+
+def release_cards_from_frames(board: dict, card_ids: set[str], keep_frame_id: str | None = None) -> None:
+    frames = board_frames(board)
+    kept = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        if keep_frame_id and frame.get("id") == keep_frame_id:
+            kept.append(frame)
+            continue
+        frame["cardIds"] = [cid for cid in (frame.get("cardIds") or []) if cid not in card_ids]
+        if frame["cardIds"]:
+            kept.append(frame)
+    frames[:] = kept
+
+
+def next_frame_title(board: dict) -> str:
+    titles = {str(f.get("title") or "").strip() for f in board_frames(board) if isinstance(f, dict)}
+    num = len(board_frames(board)) + 1
+    while f"Grupo {num}" in titles:
+        num += 1
+    return f"Grupo {num}"
+
+
+def find_frame(board: dict, selector: str) -> dict | None:
+    sel = str(selector or "").strip()
+    if not sel:
+        return None
+    frames = [f for f in board_frames(board) if isinstance(f, dict)]
+    for f in frames:
+        if f.get("id") == sel:
+            return f
+    low = sel.lower()
+    exact = [f for f in frames if str(f.get("title") or "").strip().lower() == low]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        ids = ", ".join(str(f.get("id")) for f in exact)
+        raise SystemExit(f"Multiple frames match title {selector!r}: {ids}. Pass the frame id explicitly.")
+    partial = [f for f in frames if low in str(f.get("title") or "").strip().lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        matches = ", ".join(f"{f.get('title')!r} ({f.get('id')})" for f in partial)
+        raise SystemExit(f"Ambiguous frame selector {selector!r}: {matches}. Pass exact title or id.")
+    return None
+
+
+def serialize_frame(board: dict, frame: dict) -> dict:
+    by_id = {c["id"]: c for c in board["cards"]}
+    valid_ids = [cid for cid in (frame.get("cardIds") or []) if cid in by_id]
+    return {
+        "id": frame.get("id"),
+        "title": frame.get("title") or "",
+        "colorKey": frame.get("colorKey") or VALID_FRAME_COLORS[0],
+        "cards": [by_id[cid]["code"] for cid in valid_ids],
+        "cardIds": valid_ids,
+    }
+
+
+def add_card_to_named_frame(board: dict, card_id: str, title: str, color: str | None = None) -> dict:
+    clean = title.strip()
+    frames = board_frames(board)
+    existing = next(
+        (f for f in frames if isinstance(f, dict) and str(f.get("title") or "").strip().lower() == clean.lower()),
+        None,
+    )
+    if existing:
+        release_cards_from_frames(board, {card_id}, keep_frame_id=existing.get("id"))
+        if card_id not in (existing.get("cardIds") or []):
+            existing.setdefault("cardIds", []).append(card_id)
+        if color:
+            existing["colorKey"] = resolve_frame_color(color, existing.get("colorKey"))
+        return existing
+    release_cards_from_frames(board, {card_id})
+    frames = board_frames(board)
+    default_color = VALID_FRAME_COLORS[len(frames) % len(VALID_FRAME_COLORS)]
+    frame = {
+        "id": f"frame_{int(datetime.now(timezone.utc).timestamp() * 1000):x}_{secrets.token_hex(2)}",
+        "title": clean or next_frame_title(board),
+        "colorKey": resolve_frame_color(color, default_color),
+        "cardIds": [card_id],
+    }
+    frames.append(frame)
+    return frame
 
 
 def next_loop_code(board: dict) -> str:
@@ -624,6 +757,12 @@ def cmd_list(args: argparse.Namespace) -> None:
     if args.type:
         cards = [c for c in cards if c.get("type") == args.type]
     by_id = {c["id"]: c for c in board["cards"]}
+    visible_ids = {c["id"] for c in cards}
+    visible_frames = [
+        serialize_frame(board, f)
+        for f in board_frames(board)
+        if isinstance(f, dict) and any(cid in visible_ids for cid in (f.get("cardIds") or []))
+    ]
     if args.json:
         out_cards = []
         for c in cards:
@@ -632,24 +771,50 @@ def cmd_list(args: argparse.Namespace) -> None:
                 {
                     **c,
                     "agent": c.get("agent"),
+                    "frame": card_frame(board, c["id"]),
                     "dependsOn": deps,
                     "blocks": blocks,
                     "mdPath": display_path(card_md_path(board, c)),
                     "ref": format_ref(board, c),
                 }
             )
-        out_edges = [
-            {
+        out_edges = []
+        for e in board["edges"]:
+            if e.get("from") not in by_id or e.get("to") not in by_id:
+                continue
+            item = {
                 "id": e.get("id"),
                 "from": by_id[e["from"]]["code"],
                 "to": by_id[e["to"]]["code"],
             }
-            for e in board["edges"]
-            if e.get("from") in by_id and e.get("to") in by_id
-        ]
-        print(json.dumps({"space": space, "cards": out_cards, "edges": out_edges}, indent=2, ensure_ascii=False))
+            if is_loop_edge(e):
+                item.update(
+                    {
+                        "kind": "loop",
+                        "loopId": e.get("loopId") or "L-01",
+                        "until": str(e.get("until") or "").strip(),
+                        "iteration": max(1, int(e.get("iteration") or 1)),
+                        "maxIterations": max(1, int(e.get("maxIterations") or DEFAULT_LOOP_MAX)),
+                        "passed": bool(e.get("passed")),
+                    }
+                )
+            out_edges.append(item)
+        print(
+            json.dumps(
+                {"space": space, "cards": out_cards, "edges": out_edges, "frames": visible_frames},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return
-    print(f"Space: {space.get('name')} ({space.get('id')}) — {len(cards)} card(s), {len(board['edges'])} edge(s)")
+    vis_loops = [e for e in loop_edges(board) if e.get("from") in visible_ids and e.get("to") in visible_ids]
+    vis_deps = [e for e in dep_edges(board) if e.get("from") in visible_ids and e.get("to") in visible_ids]
+    counts = [f"{len(cards)} card(s)", f"{len(vis_deps)} edge(s)"]
+    if vis_loops:
+        counts.append(f"{len(vis_loops)} loop(s)")
+    if visible_frames:
+        counts.append(f"{len(visible_frames)} frame(s)")
+    print(f"Space: {space.get('name')} ({space.get('id')}) — {', '.join(counts)}")
     for c in cards:
         deps, blocks = card_relations(board, c["id"])
         rel = []
@@ -658,10 +823,30 @@ def cmd_list(args: argparse.Namespace) -> None:
         if blocks:
             rel.append(f"→ {','.join(blocks)}")
         rel_str = f"  [{' | '.join(rel)}]" if rel else ""
+        fr = card_frame(board, c["id"])
+        fr_str = f"  {{{fr['title']}}}" if fr else ""
+        ag = c.get("agent")
+        ag_str = f"  @{ag['terminal']}" if isinstance(ag, dict) and ag.get("terminal") else ""
         print(
             f"  #{c['code']} [{c['type']}/{c['status']}/{c.get('priority', 'med')}] "
-            f"({c.get('x', 0)},{c.get('y', 0)}) {c['title']}{rel_str}"
+            f"({c.get('x', 0)},{c.get('y', 0)}) {c['title']}{fr_str}{ag_str}{rel_str}"
         )
+    if vis_loops:
+        print("Loops:")
+        for e in vis_loops:
+            gate_code = by_id[e["from"]]["code"]
+            entry_code = by_id[e["to"]]["code"]
+            lid = e.get("loopId") or "L-01"
+            cur = max(1, int(e.get("iteration") or 1))
+            mx = max(1, int(e.get("maxIterations") or DEFAULT_LOOP_MAX))
+            state = "passed" if e.get("passed") else f"{cur}/{mx}"
+            until = f" · until: {str(e.get('until')).strip()}" if str(e.get("until") or "").strip() else ""
+            print(f"  {lid}: #{gate_code} ↺ #{entry_code} ({state}){until}")
+    if visible_frames:
+        print("Frames:")
+        for fr in visible_frames:
+            codes = ", ".join(f"#{code}" for code in fr["cards"])
+            print(f"  [{fr['colorKey']}] {fr['title']} ({fr['id']}): {codes}")
 
 
 def cmd_add(args: argparse.Namespace) -> None:
@@ -712,15 +897,22 @@ def cmd_add(args: argparse.Namespace) -> None:
     for dep in after_cards:
         add_edge(board, dep, card)
         synced.append(dep)
+    added_frame = None
+    if getattr(args, "frame", None):
+        added_frame = add_card_to_named_frame(board, card["id"], args.frame)
     if after_cards and board.get("autoFlow"):
         arrange_by_deps(board)
     save_board_and_cards(board, space, synced)
     md = display_path(card_md_path(board, card))
     if args.json:
-        print(json.dumps({"space": space, "card": card, "mdPath": md, "ref": format_ref(board, card)}, indent=2, ensure_ascii=False))
+        payload = {"space": space, "card": card, "mdPath": md, "ref": format_ref(board, card)}
+        if added_frame:
+            payload["frame"] = serialize_frame(board, added_frame)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
     deps_msg = f" after {', '.join('#' + d['code'] for d in after_cards)}" if after_cards else ""
-    print(f"Created #{card['code']} ({card['type']}/{card['status']}) at ({x}, {y}){deps_msg} in {space.get('name')}")
+    frame_msg = f" in frame {added_frame['title']!r}" if added_frame else ""
+    print(f"Created #{card['code']} ({card['type']}/{card['status']}) at ({x}, {y}){deps_msg}{frame_msg} in {space.get('name')}")
     print(f"File: {md}")
     print(f"Ref:  {format_ref(board, card)}")
 
@@ -1088,6 +1280,10 @@ def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
     by_id = {c["id"]: c for c in cards}
     edges = [e for e in dep_edges(board) if e.get("from") in valid and e.get("to") in valid and e.get("from") != e.get("to")]
     has_loops = any(e.get("from") in valid and e.get("to") in valid for e in loop_edges(board))
+    has_frames = any(
+        isinstance(f, dict) and any(cid in valid for cid in (f.get("cardIds") or []))
+        for f in board_frames(board)
+    )
 
     undir: dict[str, set[str]] = {c["id"]: set() for c in cards}
     for e in edges:
@@ -1119,14 +1315,15 @@ def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
 
     connected.sort(key=lambda comp: (-len(comp), min(c.get("code", "") for c in comp)))
 
-    cur_y = 72 if has_loops else 16
+    cur_y = 72 if has_loops else (56 if has_frames else 16)
+    comp_gap = FRAME_COMPONENT_GAP_Y if has_frames else COMPONENT_GAP_Y
     max_cols = 2
     for comp in connected:
         comp_ids = {c["id"] for c in comp}
         comp_edges = [e for e in edges if e.get("from") in comp_ids and e.get("to") in comp_ids]
         max_bottom, cols = layout_flow_component(comp, comp_edges, 16, cur_y)
         max_cols = max(max_cols, cols)
-        cur_y = snap(max_bottom + COMPONENT_GAP_Y)
+        cur_y = snap(max_bottom + comp_gap)
 
     if isolated:
         cols = max(1, min(max_cols, len(isolated)))
@@ -1176,6 +1373,34 @@ def cmd_arrange(args: argparse.Namespace) -> None:
             c["x"] = snap(16 + col * step_x)
             c["y"] = snap(col_y[g])
             col_y[g] += estimate_height(c) + GAP_Y
+    elif mode == "frame":
+        by_id = {c["id"]: c for c in cards}
+        valid_ids = set(by_id)
+        frame_step_x = CARD_WIDTH + 64
+        col_idx = 0
+        placed: set[str] = set()
+        for f in board_frames(board):
+            if not isinstance(f, dict):
+                continue
+            members = [by_id[cid] for cid in (f.get("cardIds") or []) if cid in valid_ids and cid not in placed]
+            if not members:
+                continue
+            x = snap(24 + col_idx * frame_step_x)
+            y = 56
+            for c in sorted(members, key=lambda item: item.get("code", "")):
+                c["x"] = x
+                c["y"] = snap(y)
+                y += estimate_height(c) + GAP_Y
+                placed.add(c["id"])
+            col_idx += 1
+        unframed = [c for c in cards if c["id"] not in placed]
+        if unframed:
+            x = snap(24 + col_idx * frame_step_x)
+            y = 56
+            for c in sorted(unframed, key=lambda item: item.get("code", "")):
+                c["x"] = x
+                c["y"] = snap(y)
+                y += estimate_height(c) + GAP_Y
     else:
         cols = max(1, args.cols)
         col_y = [16] * cols
@@ -1256,14 +1481,7 @@ def cmd_show(args: argparse.Namespace) -> None:
         if check_matches
         else None
     )
-    frame = next(
-        (
-            {"id": f.get("id"), "title": f.get("title"), "colorKey": f.get("colorKey")}
-            for f in (board.get("frames") or [])
-            if isinstance(f, dict) and card["id"] in (f.get("cardIds") or [])
-        ),
-        None,
-    )
+    frame = card_frame(board, card["id"])
     payload = {
         "space": {"id": space.get("id"), "name": space.get("name"), "folder": space.get("folder")},
         "card": {
@@ -1497,10 +1715,7 @@ def cmd_delete(args: argparse.Namespace) -> None:
             kept_edges.append(e)
     board["edges"] = kept_edges
     # Canvas frames: forget the deleted card and drop frames left empty.
-    if isinstance(board.get("frames"), list):
-        for frame in board["frames"]:
-            frame["cardIds"] = [cid for cid in frame.get("cardIds") or [] if cid != card["id"]]
-        board["frames"] = [f for f in board["frames"] if f["cardIds"]]
+    release_cards_from_frames(board, {card["id"]})
     md = card_md_path(board, card)
     try:
         md.unlink()
@@ -1552,6 +1767,117 @@ def cmd_ref(args: argparse.Namespace) -> None:
     print(format_ref(board, card))
 
 
+def _resolve_card_ids(board: dict, raw_codes: list[str] | None) -> list[str]:
+    tokens = _parse_code_tokens(raw_codes)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        card = find_card(board, tok)
+        if not card:
+            raise SystemExit(f"Card not found: {tok!r}")
+        if card["id"] not in seen:
+            seen.add(card["id"])
+            ids.append(card["id"])
+    return ids
+
+
+def cmd_frames(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    frames = [serialize_frame(board, f) for f in board_frames(board) if isinstance(f, dict)]
+    if args.json:
+        print(json.dumps({"space": space, "frames": frames}, indent=2, ensure_ascii=False))
+        return
+    if not frames:
+        print(f"No frames in {space.get('name')}.")
+        return
+    print(f"Space: {space.get('name')} ({space.get('id')}) — {len(frames)} frame(s)")
+    for fr in frames:
+        codes = ", ".join(f"#{c}" for c in fr["cards"])
+        print(f"  [{fr['colorKey']}] {fr['title']} ({fr['id']}): {codes}")
+
+
+def cmd_frame(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    card_ids = _resolve_card_ids(board, args.codes)
+    if not card_ids:
+        raise SystemExit("Pass at least one card code to group into a frame.")
+    release_cards_from_frames(board, set(card_ids))
+    frames = board_frames(board)
+    title = (args.title or "").strip() or next_frame_title(board)
+    default_color = VALID_FRAME_COLORS[len(frames) % len(VALID_FRAME_COLORS)]
+    color_key = resolve_frame_color(args.color, default_color)
+    frame = {
+        "id": f"frame_{int(datetime.now(timezone.utc).timestamp() * 1000):x}_{secrets.token_hex(2)}",
+        "title": title,
+        "colorKey": color_key,
+        "cardIds": card_ids,
+    }
+    frames.append(frame)
+    save_board_and_cards(board, space, [])
+    ser = serialize_frame(board, frame)
+    if args.json:
+        print(json.dumps({"space": space, "frame": ser}, indent=2, ensure_ascii=False))
+        return
+    codes = ", ".join(f"#{c}" for c in ser["cards"])
+    print(f"Created frame {ser['title']!r} ({ser['id']}, {ser['colorKey']}): {codes}")
+
+
+def cmd_frame_update(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    frame = find_frame(board, args.frame)
+    if not frame:
+        raise SystemExit(f"Frame not found: {args.frame!r}. Run 'herdr-canvas frames' to list frames.")
+    if args.title is not None and args.title.strip():
+        frame["title"] = args.title.strip()
+    if args.color is not None:
+        frame["colorKey"] = resolve_frame_color(args.color, frame.get("colorKey"))
+
+    cur_ids = list(frame.get("cardIds") or [])
+    if args.cards:
+        cur_ids = _resolve_card_ids(board, args.cards)
+    if args.add:
+        for cid in _resolve_card_ids(board, args.add):
+            if cid not in cur_ids:
+                cur_ids.append(cid)
+    if args.remove:
+        rm_ids = set(_resolve_card_ids(board, args.remove))
+        cur_ids = [cid for cid in cur_ids if cid not in rm_ids]
+
+    known = {c["id"] for c in board["cards"]}
+    cur_ids = [cid for cid in cur_ids if cid in known]
+    if cur_ids:
+        release_cards_from_frames(board, set(cur_ids), keep_frame_id=frame.get("id"))
+        frame["cardIds"] = cur_ids
+        save_board_and_cards(board, space, [])
+        ser = serialize_frame(board, frame)
+        if args.json:
+            print(json.dumps({"space": space, "frame": ser}, indent=2, ensure_ascii=False))
+            return
+        codes = ", ".join(f"#{c}" for c in ser["cards"])
+        print(f"Updated frame {ser['title']!r} ({ser['id']}, {ser['colorKey']}): {codes}")
+    else:
+        board["frames"] = [f for f in board_frames(board) if f is not frame]
+        save_board_and_cards(board, space, [])
+        if args.json:
+            print(json.dumps({"space": space, "removedFrame": frame.get("id")}, indent=2, ensure_ascii=False))
+            return
+        print(f"Removed empty frame {frame.get('title')!r} ({frame.get('id')}).")
+
+
+def cmd_unframe(args: argparse.Namespace) -> None:
+    space = resolve_space(args.space)
+    board = load_board(space)
+    frame = find_frame(board, args.frame)
+    if not frame:
+        raise SystemExit(f"Frame not found: {args.frame!r}. Run 'herdr-canvas frames' to list frames.")
+    board["frames"] = [f for f in board_frames(board) if f is not frame]
+    save_board_and_cards(board, space, [])
+    print(f"Ungrouped frame {frame.get('title')!r} ({frame.get('id')}) in {space.get('name')} (cards preserved).")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="herdr-canvas", description="Manage Herdr Canvas cards and dependencies per space.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1583,6 +1909,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--body", default="", help="Markdown description / checklist")
     add.add_argument("--space", help="Space id or name (default: auto-detect)")
     add.add_argument("--after", action="append", help="Connect prerequisite card(s) -> new card (repeatable, e.g. --after C-01)")
+    add.add_argument("--frame", help="Add the new card to a named frame (creates the frame if it does not exist)")
     add.add_argument("--x", type=int, help="Explicit X coordinate (snapped to 8px)")
     add.add_argument("--y", type=int, help="Explicit Y coordinate (snapped to 8px)")
     add.add_argument("--near", help="Place near an existing card code (e.g. C-01)")
@@ -1654,7 +1981,7 @@ def build_parser() -> argparse.ArgumentParser:
     arr = sub.add_parser("arrange", help="Auto-arrange cards cleanly on the canvas")
     arr.add_argument("--space")
     arr.add_argument("--cols", type=int, default=2)
-    arr.add_argument("--group-by", choices=("auto", "deps", "status", "type", "none"), default="auto")
+    arr.add_argument("--group-by", choices=("auto", "deps", "status", "type", "frame", "none"), default="auto")
     arr.add_argument("--archived", action="store_true", help="Arrange archived cards instead of active cards")
     arr.set_defaults(func=cmd_arrange)
 
@@ -1692,6 +2019,35 @@ def build_parser() -> argparse.ArgumentParser:
     unasg.add_argument("code", help="Card code (e.g. C-01)")
     unasg.add_argument("--space")
     unasg.set_defaults(func=cmd_unassign)
+
+    frs = sub.add_parser("frames", help="List named frames (card groups) in a space")
+    frs.add_argument("--space", help="Space id or name (default: auto-detect)")
+    frs.add_argument("--json", action="store_true")
+    frs.set_defaults(func=cmd_frames)
+
+    fr = sub.add_parser("frame", help="Create a named frame grouping one or more cards")
+    fr.add_argument("codes", nargs="+", help="Card code(s) to group (space or comma separated, e.g. C-01 C-02)")
+    fr.add_argument("--title", help="Frame title (default: Grupo N)")
+    fr.add_argument("--color", help="Color name or theme key: accent, blue, green, purple, cyan, red (or ansi1..ansi6)")
+    fr.add_argument("--space", help="Space id or name (default: auto-detect)")
+    fr.add_argument("--json", action="store_true")
+    fr.set_defaults(func=cmd_frame)
+
+    fru = sub.add_parser("frame-update", help="Rename, recolor, or edit member cards of an existing frame")
+    fru.add_argument("frame", help="Frame title or id")
+    fru.add_argument("--title", help="New frame title")
+    fru.add_argument("--color", help="New color: accent, blue, green, purple, cyan, red (or ansi1..ansi6)")
+    fru.add_argument("--add", action="append", help="Card code(s) to add to the frame (comma-separated or repeatable)")
+    fru.add_argument("--remove", action="append", help="Card code(s) to remove from the frame (comma-separated or repeatable)")
+    fru.add_argument("--cards", action="append", help="Replace the frame's member cards with these code(s)")
+    fru.add_argument("--space", help="Space id or name (default: auto-detect)")
+    fru.add_argument("--json", action="store_true")
+    fru.set_defaults(func=cmd_frame_update)
+
+    unfr = sub.add_parser("unframe", help="Ungroup a frame without deleting its cards")
+    unfr.add_argument("frame", help="Frame title or id")
+    unfr.add_argument("--space", help="Space id or name (default: auto-detect)")
+    unfr.set_defaults(func=cmd_unframe)
 
     rf = sub.add_parser("ref", help="Print the canonical card reference string")
     rf.add_argument("code")

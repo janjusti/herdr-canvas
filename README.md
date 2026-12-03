@@ -72,17 +72,21 @@ cd herdr-canvas
 ```bash
 herdr-canvas spaces
 herdr-canvas list
-herdr-canvas show C-01                         # metadados, loops, imagens e corpo/checklist completos
-herdr-canvas add --type feature --title "Implementar endpoint" --body "- [ ] Rota\n- [ ] Testes"
-herdr-canvas add --type check --after C-01 --title "Validar E2E"
+herdr-canvas show C-01                         # metadados, loops, frame, imagens e corpo/checklist completos
+herdr-canvas add --type feature --frame "Fase 1: API" --title "Implementar endpoint" --body "- [ ] Rota\n- [ ] Testes"
+herdr-canvas add --type check --after C-01 --frame "Fase 1: API" --title "Validar E2E"
 herdr-canvas loop C-02 C-01 --until "Testes E2E e lint verdes" --max 5
 herdr-canvas loop-retry C-02 --reason "Falhou teste de contrato"
 herdr-canvas loop-retry C-02 --reopen C-01 --reason "Ajuste pontual"   # ou --only-gate
 herdr-canvas loop-pass C-02
+herdr-canvas frame C-01 C-02 --title "Fase 1: API" --color blue        # criar grupo nomeado
+herdr-canvas frame-update "Fase 1: API" --color green --add C-03       # renomear, recolorir ou editar membros
+herdr-canvas frames                                                    # listar frames do space
+herdr-canvas unframe "Fase 1: API"                                     # desagrupar sem apagar cards
 herdr-canvas attach-image C-02 shot1.png shot2.png --mention           # múltiplas imagens em 1 chamada
 herdr-canvas assign C-01 "$HC_TERMINAL_ID"    # vincula o terminal atual (ou t7, machine/t7)
 herdr-canvas unassign C-01
-herdr-canvas arrange
+herdr-canvas arrange                          # --group-by deps | frame | status | type
 herdr-canvas archive C-01 C-02
 ```
 
