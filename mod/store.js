@@ -12,6 +12,11 @@ export const CARD_GAP_Y = 28;
 export const FLOW_GAP_X = 76;
 export const FLOW_GAP_Y = 32;
 export const COMPONENT_GAP_Y = 56;
+export const FRAME_PAD_X = 24;
+export const FRAME_PAD_TOP = 44;
+export const FRAME_PAD_BOTTOM = 22;
+const FRAME_MACRO_GAP_X = 96;
+const FRAME_MACRO_GAP_Y = 64;
 export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 1.6;
 export const DEFAULT_LOOP_MAX = 5;
@@ -1795,35 +1800,36 @@ export function estimateCardHeight(card) {
   return 88 + titleLines * 20 + (bodyLines ? bodyLines * 17 + 8 : 0) + agentH;
 }
 
-function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
-  const idSet = new Set(compCards.map((c) => c.id));
-  const outAdj = new Map(compCards.map((c) => [c.id, []]));
-  const inAdj = new Map(compCards.map((c) => [c.id, []]));
-  for (const e of compEdges) {
+function layoutSugiyamaUnits(units, unitEdges, startX, startY, gapX, gapY) {
+  if (!units.length) return { positions: new Map(), maxX: startX, maxY: startY, columns: 0 };
+  const idSet = new Set(units.map((u) => u.id));
+  const outAdj = new Map(units.map((u) => [u.id, []]));
+  const inAdj = new Map(units.map((u) => [u.id, []]));
+  for (const e of unitEdges) {
     if (!idSet.has(e.from) || !idSet.has(e.to) || e.from === e.to) continue;
     if (!outAdj.get(e.from).includes(e.to)) outAdj.get(e.from).push(e.to);
     if (!inAdj.get(e.to).includes(e.from)) inAdj.get(e.to).push(e.from);
   }
 
   // 1. Topological longest-path layering with graceful cycle breaking.
-  const indeg = new Map(compCards.map((c) => [c.id, inAdj.get(c.id).length]));
+  const indeg = new Map(units.map((u) => [u.id, inAdj.get(u.id).length]));
   const layer = new Map();
   const visited = new Set();
   const cmpRoot = (a, b) =>
     (outAdj.get(b.id).length - outAdj.get(a.id).length) || a.code.localeCompare(b.code);
 
   const queue = [];
-  for (const c of [...compCards].sort(cmpRoot)) {
-    if (indeg.get(c.id) === 0) {
-      layer.set(c.id, 0);
-      queue.push(c.id);
+  for (const u of [...units].sort(cmpRoot)) {
+    if (indeg.get(u.id) === 0) {
+      layer.set(u.id, 0);
+      queue.push(u.id);
     }
   }
 
-  while (visited.size < compCards.length) {
+  while (visited.size < units.length) {
     if (!queue.length) {
-      const rem = compCards
-        .filter((c) => !visited.has(c.id))
+      const rem = units
+        .filter((u) => !visited.has(u.id))
         .sort((a, b) => (indeg.get(a.id) - indeg.get(b.id)) || cmpRoot(a, b));
       const pick = rem[0];
       const knownParentLayers = inAdj
@@ -1849,32 +1855,32 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
   }
 
   // Pull pure source nodes right so feeders sit right beside their earliest downstream target.
-  for (const c of compCards) {
-    if (inAdj.get(c.id).length === 0 && outAdj.get(c.id).length > 0) {
-      const minChildLayer = Math.min(...outAdj.get(c.id).map((vid) => layer.get(vid) ?? 0));
+  for (const u of units) {
+    if (inAdj.get(u.id).length === 0 && outAdj.get(u.id).length > 0) {
+      const minChildLayer = Math.min(...outAdj.get(u.id).map((vid) => layer.get(vid) ?? 0));
       if (minChildLayer > 1) {
-        layer.set(c.id, minChildLayer - 1);
+        layer.set(u.id, minChildLayer - 1);
       }
     }
   }
 
-  const minLayer = Math.min(...compCards.map((c) => layer.get(c.id) ?? 0));
+  const minLayer = Math.min(...units.map((u) => layer.get(u.id) ?? 0));
   let maxLayer = 0;
-  for (const c of compCards) {
-    const l = (layer.get(c.id) ?? 0) - minLayer;
-    layer.set(c.id, l);
+  for (const u of units) {
+    const l = (layer.get(u.id) ?? 0) - minLayer;
+    layer.set(u.id, l);
     if (l > maxLayer) maxLayer = l;
   }
 
-  // 2. Expand long edges (span > 1 layer) with virtual corridor nodes so cards never cover passing arrows.
+  // 2. Expand long edges (span > 1 layer) with virtual corridor nodes so units never cover passing arrows.
   const CORRIDOR_HEIGHT = 44;
   const nodesById = new Map();
   const vOut = new Map();
   const vIn = new Map();
-  for (const c of compCards) {
-    nodesById.set(c.id, { id: c.id, code: c.code, card: c, isDummy: false, h: heightOf(c) });
-    vOut.set(c.id, []);
-    vIn.set(c.id, []);
+  for (const u of units) {
+    nodesById.set(u.id, { id: u.id, code: u.code, unit: u, isDummy: false, w: u.w, h: u.h });
+    vOut.set(u.id, []);
+    vIn.set(u.id, []);
   }
   const addVEdge = (u, v) => {
     if (!vOut.get(u).includes(v)) vOut.get(u).push(v);
@@ -1882,17 +1888,18 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
   };
 
   let dummySeq = 0;
-  for (const c of compCards) {
-    const lu = layer.get(c.id);
-    for (const vid of outAdj.get(c.id)) {
+  for (const u of units) {
+    const lu = layer.get(u.id);
+    for (const vid of outAdj.get(u.id)) {
       const lv = layer.get(vid);
-      if (lv - lu <= 1) {
-        addVEdge(c.id, vid);
+      if (lv <= lu) continue;
+      if (lv - lu === 1) {
+        addVEdge(u.id, vid);
       } else {
-        let prev = c.id;
+        let prev = u.id;
         for (let ml = lu + 1; ml < lv; ml++) {
           const did = `__dummy_${++dummySeq}`;
-          nodesById.set(did, { id: did, code: `${c.code}~${ml}`, card: null, isDummy: true, h: CORRIDOR_HEIGHT });
+          nodesById.set(did, { id: did, code: `${u.code}~${ml}`, unit: null, isDummy: true, w: 0, h: CORRIDOR_HEIGHT });
           layer.set(did, ml);
           vOut.set(did, []);
           vIn.set(did, []);
@@ -1933,7 +1940,6 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
         if (preds.length) {
           score.set(n.id, preds.reduce((sum, pid) => sum + (pos.get(pid) ?? 0), 0) / preds.length);
         } else {
-          // Pure feeder pulled into an inner layer: tuck onto the outer top lane so it never splits corridors.
           score.set(n.id, -1);
         }
       });
@@ -1946,7 +1952,6 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
         const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l);
         const succs = vOut.get(n.id).filter((vid) => (layer.get(vid) ?? 0) > l);
         if (l > 0 && preds.length === 0) {
-          // Keep pulled-right feeders on outer edge (top if target is in upper half, else bottom).
           const targetIdx = succs.length
             ? succs.reduce((sum, vid) => sum + (pos.get(vid) ?? 0), 0) / succs.length
             : 0;
@@ -1967,21 +1972,20 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
   const centerOf = (id) => (posY.get(id) ?? 0) + (nodesById.get(id)?.h ?? 0) / 2;
 
   const packLayer = (list, desiredCenters) => {
-    // Anchor first item with a desired position; pack any leading unanchored feeders snugly above it.
     const firstAnchored = list.findIndex((n) => desiredCenters.has(n.id));
     if (firstAnchored > 0) {
       const anchor = list[firstAnchored];
       let topCursor = desiredCenters.get(anchor.id) - anchor.h / 2;
       for (let i = firstAnchored - 1; i >= 0; i--) {
         const n = list[i];
-        const y = topCursor - FLOW_GAP_Y - n.h;
+        const y = topCursor - gapY - n.h;
         posY.set(n.id, y);
         topCursor = y;
       }
     }
 
     let cursor = firstAnchored > 0
-      ? posY.get(list[firstAnchored - 1].id) + list[firstAnchored - 1].h + FLOW_GAP_Y
+      ? posY.get(list[firstAnchored - 1].id) + list[firstAnchored - 1].h + gapY
       : 0;
     let hasPlaced = firstAnchored > 0;
     const startIdx = firstAnchored > 0 ? firstAnchored : 0;
@@ -1997,12 +2001,11 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
         y = hasPlaced ? cursor : 0;
       }
       posY.set(n.id, y);
-      cursor = y + n.h + FLOW_GAP_Y;
+      cursor = y + n.h + gapY;
       hasPlaced = true;
     }
   };
 
-  // Forward placement (left -> right)
   for (let l = 0; l <= maxLayer; l++) {
     const desired = new Map();
     if (l > 0) {
@@ -2016,16 +2019,12 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
     packLayer(layers[l], desired);
   }
 
-  // Backward refinement (right -> left) blending predecessors and successors so corridors stay straight.
   for (let l = maxLayer - 1; l >= 0; l--) {
     const desired = new Map();
     for (const n of layers[l]) {
       const preds = vIn.get(n.id).filter((pid) => (layer.get(pid) ?? 0) < l && posY.has(pid));
       const succs = vOut.get(n.id).filter((vid) => (layer.get(vid) ?? 0) > l && posY.has(vid));
-      if (l > 0 && preds.length === 0) {
-        // Leave pulled-right feeders unanchored so packLayer hugs them cleanly outside the corridor.
-        continue;
-      }
+      if (l > 0 && preds.length === 0) continue;
       if (preds.length && succs.length) {
         const pAvg = preds.reduce((sum, pid) => sum + centerOf(pid), 0) / preds.length;
         const sAvg = succs.reduce((sum, vid) => sum + centerOf(vid), 0) / succs.length;
@@ -2039,7 +2038,6 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
     packLayer(layers[l], desired);
   }
 
-  // Final forward settle on real + dummy nodes in case layer 0 shifted during backward refinement.
   for (let l = 1; l <= maxLayer; l++) {
     const desired = new Map();
     for (const n of layers[l]) {
@@ -2057,50 +2055,244 @@ function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY) {
     packLayer(layers[l], desired);
   }
 
-  // Normalize vertical origin to startY using real cards and snap coordinates to grid.
+  // Normalize vertical origin to startY using real units and compute variable-width layer X offsets.
   let minY = Infinity;
-  for (const c of compCards) {
-    const y = posY.get(c.id) ?? 0;
+  for (const u of units) {
+    const y = posY.get(u.id) ?? 0;
     if (y < minY) minY = y;
   }
   if (!Number.isFinite(minY)) minY = 0;
 
+  const positions = new Map();
+  let curX = snapGrid(startX);
+  let maxX = curX;
   let maxBottom = startY;
-  const stepX = CARD_WIDTH + FLOW_GAP_X;
   for (let l = 0; l <= maxLayer; l++) {
-    const x = snapGrid(startX + l * stepX);
+    const layerW = layers[l].reduce((m, n) => (n.isDummy ? m : Math.max(m, n.w)), 0);
     let prevBottom = -Infinity;
     for (const n of layers[l]) {
       let y = snapGrid(startY + ((posY.get(n.id) ?? 0) - minY));
-      if (prevBottom !== -Infinity && y < prevBottom + FLOW_GAP_Y) {
-        y = snapGrid(prevBottom + FLOW_GAP_Y);
+      if (prevBottom !== -Infinity && y < prevBottom + gapY) {
+        y = snapGrid(prevBottom + gapY);
       }
       prevBottom = y + n.h;
-      if (!n.isDummy && n.card) {
-        n.card.x = x;
-        n.card.y = y;
+      if (!n.isDummy && n.unit) {
+        positions.set(n.unit.id, { x: curX, y });
+        if (curX + n.w > maxX) maxX = curX + n.w;
         if (prevBottom > maxBottom) maxBottom = prevBottom;
       }
     }
+    curX = snapGrid(curX + layerW + gapX);
   }
 
-  return { maxY: maxBottom, columns: maxLayer + 1 };
+  return { positions, maxX, maxY: maxBottom, columns: maxLayer + 1 };
 }
 
-function connectedComponents(cards, liveEdges) {
+function layoutFlatCards(compCards, compEdges, heightOf, startX, startY) {
+  const units = compCards.map((c) => ({ id: c.id, code: c.code, w: CARD_WIDTH, h: heightOf(c) }));
+  const res = layoutSugiyamaUnits(units, compEdges, startX, startY, FLOW_GAP_X, FLOW_GAP_Y);
+  for (const c of compCards) {
+    const pos = res.positions.get(c.id);
+    if (pos) {
+      c.x = pos.x;
+      c.y = pos.y;
+    }
+  }
+  return { maxY: res.maxY, columns: res.columns };
+}
+
+function computeFrameTopPad(memberCards, internalLoops, localPos) {
+  let padTop = snapGrid(FRAME_PAD_TOP);
+  if (!internalLoops.length || !memberCards.length) return padTop;
+  let minCardY = Infinity;
+  for (const c of memberCards) {
+    const p = localPos.get(c.id);
+    if (p && p.y < minCardY) minCardY = p.y;
+  }
+  if (!Number.isFinite(minCardY)) return padTop;
+  for (const e of internalLoops) {
+    const pFrom = localPos.get(e.from);
+    const pTo = localPos.get(e.to);
+    if (!pFrom || !pTo) continue;
+    const minX = Math.min(pFrom.x, pTo.x);
+    const maxX = Math.max(pFrom.x, pTo.x);
+    let cycleTop = Math.min(pFrom.y, pTo.y);
+    for (const c of memberCards) {
+      const p = localPos.get(c.id);
+      if (p && p.x >= minX && p.x <= maxX && p.y < cycleTop) cycleTop = p.y;
+    }
+    const spanX = Math.abs(pTo.x - pFrom.x);
+    const archLift = Math.max(54, Math.min(148, 56 + spanX * 0.16));
+    const midY = 0.125 * (pFrom.y + pTo.y - 2) + 0.75 * (cycleTop - archLift);
+    const needed = Math.ceil((minCardY - midY) + 52);
+    if (needed > padTop) padTop = needed;
+  }
+  return snapGrid(padTop);
+}
+
+function layoutFrameUnit(frame, memberCards, internalEdges, internalLoops, heightOf) {
+  const { connected, isolated } = connectedComponents(memberCards, internalEdges);
+  const localPos = new Map();
+  let curY = 0;
+  let maxCols = 1;
+  for (let i = 0; i < connected.length; i++) {
+    const sub = connected[i];
+    const subIds = new Set(sub.map((c) => c.id));
+    const subEdges = internalEdges.filter((e) => subIds.has(e.from) && subIds.has(e.to));
+    const subHasLoop = internalLoops.some((e) => subIds.has(e.from) && subIds.has(e.to));
+    if (i > 0 && subHasLoop) curY = snapGrid(curY + LOOP_HEADROOM);
+    const units = sub.map((c) => ({ id: c.id, code: c.code, w: CARD_WIDTH, h: heightOf(c) }));
+    const res = layoutSugiyamaUnits(units, subEdges, 0, curY, FLOW_GAP_X, FLOW_GAP_Y);
+    for (const c of sub) {
+      const p = res.positions.get(c.id);
+      if (p) localPos.set(c.id, p);
+    }
+    if (res.columns > maxCols) maxCols = res.columns;
+    curY = snapGrid(res.maxY + FLOW_GAP_Y);
+  }
+  if (isolated.length) {
+    const cols = Math.max(1, Math.min(Math.max(maxCols, 3), isolated.length));
+    const colY = new Array(cols).fill(curY);
+    const sortedIso = [...isolated].sort((a, b) => a.code.localeCompare(b.code));
+    for (const c of sortedIso) {
+      let bestCol = 0;
+      for (let i = 1; i < cols; i++) {
+        if (colY[i] < colY[bestCol]) bestCol = i;
+      }
+      const x = snapGrid(bestCol * (CARD_WIDTH + CARD_GAP_X));
+      const y = snapGrid(colY[bestCol]);
+      localPos.set(c.id, { x, y });
+      colY[bestCol] = y + heightOf(c) + CARD_GAP_Y;
+    }
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of memberCards) {
+    const p = localPos.get(c.id) ?? { x: 0, y: 0 };
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x + CARD_WIDTH > maxX) maxX = p.x + CARD_WIDTH;
+    if (p.y + heightOf(c) > maxY) maxY = p.y + heightOf(c);
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0;
+    minY = 0;
+    maxX = CARD_WIDTH;
+    maxY = 120;
+  }
+
+  const padTop = computeFrameTopPad(memberCards, internalLoops, localPos);
+  const relPos = new Map();
+  for (const c of memberCards) {
+    const p = localPos.get(c.id) ?? { x: 0, y: 0 };
+    relPos.set(c.id, {
+      dx: snapGrid(FRAME_PAD_X + (p.x - minX)),
+      dy: snapGrid(padTop + (p.y - minY)),
+    });
+  }
+  const minCode = [...memberCards].map((c) => c.code).sort()[0] ?? frame.id;
+  return {
+    id: frame.id,
+    code: minCode,
+    isFrame: true,
+    cards: memberCards,
+    w: snapGrid((maxX - minX) + FRAME_PAD_X * 2),
+    h: snapGrid((maxY - minY) + padTop + FRAME_PAD_BOTTOM),
+    relPos,
+  };
+}
+
+function layoutFlowComponent(compCards, compEdges, heightOf, startX, startY, frames = [], loopEdgeList = []) {
+  const compIds = new Set(compCards.map((c) => c.id));
+  const cardToFrame = new Map();
+  const activeFrames = [];
+  for (const f of frames ?? []) {
+    const members = (f?.cardIds ?? []).filter((id) => compIds.has(id));
+    if (!members.length) continue;
+    activeFrames.push({ frame: f, memberIds: new Set(members) });
+    for (const id of members) cardToFrame.set(id, f.id);
+  }
+  if (!activeFrames.length) {
+    return layoutFlatCards(compCards, compEdges, heightOf, startX, startY);
+  }
+
+  const byId = new Map(compCards.map((c) => [c.id, c]));
+  const macroUnits = [];
+  const unitIdByCard = new Map();
+
+  for (const { frame, memberIds } of activeFrames) {
+    const memberCards = [...memberIds].map((id) => byId.get(id)).filter(Boolean);
+    const internalEdges = compEdges.filter((e) => memberIds.has(e.from) && memberIds.has(e.to));
+    const internalLoops = (loopEdgeList ?? []).filter((e) => memberIds.has(e.from) && memberIds.has(e.to));
+    const unit = layoutFrameUnit(frame, memberCards, internalEdges, internalLoops, heightOf);
+    macroUnits.push(unit);
+    for (const c of memberCards) unitIdByCard.set(c.id, unit.id);
+  }
+  for (const c of compCards) {
+    if (cardToFrame.has(c.id)) continue;
+    macroUnits.push({
+      id: c.id,
+      code: c.code,
+      isFrame: false,
+      cards: [c],
+      w: CARD_WIDTH,
+      h: heightOf(c),
+      relPos: new Map([[c.id, { dx: 0, dy: 0 }]]),
+    });
+    unitIdByCard.set(c.id, c.id);
+  }
+
+  const macroEdgeKeys = new Set();
+  const macroEdges = [];
+  for (const e of compEdges) {
+    const u = unitIdByCard.get(e.from);
+    const v = unitIdByCard.get(e.to);
+    if (!u || !v || u === v) continue;
+    const key = `${u}->${v}`;
+    if (macroEdgeKeys.has(key)) continue;
+    macroEdgeKeys.add(key);
+    macroEdges.push({ from: u, to: v });
+  }
+
+  const res = layoutSugiyamaUnits(macroUnits, macroEdges, startX, startY, FRAME_MACRO_GAP_X, FRAME_MACRO_GAP_Y);
+  for (const unit of macroUnits) {
+    const base = res.positions.get(unit.id);
+    if (!base) continue;
+    for (const c of unit.cards) {
+      const rel = unit.relPos.get(c.id) ?? { dx: 0, dy: 0 };
+      c.x = snapGrid(base.x + rel.dx);
+      c.y = snapGrid(base.y + rel.dy);
+    }
+  }
+  return { maxY: res.maxY, columns: res.columns };
+}
+
+function connectedComponents(cards, liveEdges, frames = []) {
   const byId = new Map(cards.map((c) => [c.id, c]));
   const undir = new Map(cards.map((c) => [c.id, new Set()]));
+  const framedIds = new Set();
   for (const e of liveEdges) {
     if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) continue;
     undir.get(e.from).add(e.to);
     undir.get(e.to).add(e.from);
+  }
+  for (const f of frames ?? []) {
+    const members = (f?.cardIds ?? []).filter((id) => byId.has(id));
+    for (const id of members) framedIds.add(id);
+    for (let i = 1; i < members.length; i++) {
+      undir.get(members[0]).add(members[i]);
+      undir.get(members[i]).add(members[0]);
+    }
   }
   const seen = new Set();
   const connected = [];
   const isolated = [];
   for (const c of cards) {
     if (seen.has(c.id)) continue;
-    if (undir.get(c.id).size === 0) {
+    if (undir.get(c.id).size === 0 && !framedIds.has(c.id)) {
       seen.add(c.id);
       isolated.push(c);
       continue;
@@ -2135,7 +2327,11 @@ export async function autoFlowComponent(space, cardId, measuredHeights = null, o
   const liveDepEdges = depEdges(board).filter(
     (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
   );
-  const { connected } = connectedComponents(pool, liveDepEdges);
+  const liveLoopEdges = loopEdges(board).filter(
+    (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
+  );
+  const frames = boardFrames(board);
+  const { connected } = connectedComponents(pool, liveDepEdges, frames);
   const comp = connected.find((list) => list.some((c) => c.id === cardId));
   if (!comp || comp.length < 2) return false;
 
@@ -2143,9 +2339,10 @@ export async function autoFlowComponent(space, cardId, measuredHeights = null, o
   const heightOf = (c) => measuredHeights?.get(c.id) ?? estimateCardHeight(c);
   const compIds = new Set(comp.map((c) => c.id));
   const compEdges = liveDepEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
+  const compLoops = liveLoopEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
   const startX = snapGrid(Math.min(...comp.map((c) => c.x)));
   const startY = snapGrid(Math.min(...comp.map((c) => c.y)));
-  layoutFlowComponent(comp, compEdges, heightOf, startX, startY);
+  layoutFlowComponent(comp, compEdges, heightOf, startX, startY, frames, compLoops);
   await saveBoard(board, space);
   return true;
 }
@@ -2162,18 +2359,27 @@ export async function autoArrangeBoard(space, viewportWidth = 360, measuredHeigh
   const liveDepEdges = depEdges(board).filter(
     (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
   );
-  const hasLoops = loopEdges(board).some((e) => validIds.has(e.from) && validIds.has(e.to));
+  const liveLoopEdges = loopEdges(board).filter(
+    (e) => validIds.has(e.from) && validIds.has(e.to) && e.from !== e.to,
+  );
+  const frames = boardFrames(board);
+  const hasActiveFrames = frames.some((f) => (f?.cardIds ?? []).some((id) => validIds.has(id)));
 
-  if (liveDepEdges.length > 0) {
-    const { connected, isolated } = connectedComponents(targetCards, liveDepEdges);
-    let curY = hasLoops ? 72 : 16;
+  if (liveDepEdges.length > 0 || hasActiveFrames) {
+    const { connected, isolated } = connectedComponents(targetCards, liveDepEdges, frames);
+    const hasUnframedLoop = liveLoopEdges.some((e) => {
+      return !frames.some((f) => (f?.cardIds ?? []).includes(e.from) && (f?.cardIds ?? []).includes(e.to));
+    });
+    let curY = hasUnframedLoop ? 72 : 16;
     let maxCols = 2;
     for (const comp of connected) {
       const compIds = new Set(comp.map((c) => c.id));
       const compEdges = liveDepEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
-      const res = layoutFlowComponent(comp, compEdges, heightOf, 16, curY);
+      const compLoops = liveLoopEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
+      const res = layoutFlowComponent(comp, compEdges, heightOf, 16, curY, frames, compLoops);
       if (res.columns > maxCols) maxCols = res.columns;
-      curY = snapGrid(res.maxY + COMPONENT_GAP_Y);
+      const compHasFrame = frames.some((f) => (f?.cardIds ?? []).some((id) => compIds.has(id)));
+      curY = snapGrid(res.maxY + (compHasFrame ? FRAME_MACRO_GAP_Y : COMPONENT_GAP_Y));
     }
 
     if (isolated.length > 0) {

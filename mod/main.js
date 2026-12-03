@@ -1060,9 +1060,12 @@ export default class Canvas extends View {
     if (loopEdges(board).some((e) => listIds.has(e.from) && listIds.has(e.to))) {
       minY -= 96;
     }
-    // Room for frame titles above the topmost cards.
+    // Room for frame titles and borders around framed cards.
     if (boardFrames(board).some((f) => f.cardIds?.some((id) => listIds.has(id)))) {
+      minX -= 24;
+      maxX += 24;
       minY -= 48;
+      maxY += 22;
     }
     const contentW = Math.max(CARD_WIDTH, maxX - minX);
     const contentH = Math.max(120, maxY - minY);
@@ -2412,7 +2415,7 @@ export default class Canvas extends View {
 
   // Frame areas sit behind edges and cards. Only their title pills take the mouse, so
   // box-select and pan keep working over a frame's body.
-  renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search) {
+  renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search, graphIndex = null) {
     const cz = this.boardZoom(board);
     const byId = new Map(visibleCards.map((c) => [c.id, c]));
     const padX = Math.max(12, Math.round(24 * cz));
@@ -2421,6 +2424,11 @@ export default class Canvas extends View {
     const radius = Math.max(6, Math.round(12 * cz));
     const fontSize = Math.max(10.5, Math.min(13, Math.round(12.5 * Math.max(0.85, cz) * 10) / 10));
     const pillH = Math.round(fontSize + 8);
+    const compactLoopPill = cz < 0.34;
+    const loopBadgeHalf = compactLoopPill ? 8 : Math.round(Math.max(17, 21 * Math.max(0.75, cz)) / 2);
+    const loopTitleGap = Math.max(6, Math.round(10 * cz));
+    const titleTopInset = Math.max(3, Math.round((padTop - pillH) / 2));
+    const allLoopEdges = loopEdges(board);
     const cullPad = 140;
     const areas = [];
     const titles = [];
@@ -2428,9 +2436,22 @@ export default class Canvas extends View {
     for (const frame of boardFrames(board)) {
       const members = (frame.cardIds ?? []).map((id) => byId.get(id)).filter(Boolean);
       if (!members.length) continue;
-      const rects = members.map((c) => cardRectMap.get(c.id) ?? this.cardRect(c, board));
+      const memberIds = new Set(members.map((c) => c.id));
+      const rects = members.map((c) => cardRectMap.get(c.id) ?? this.cardRect(c, board, graphIndex));
       const x = Math.min(...rects.map((r) => r.x)) - padX;
-      const y = Math.min(...rects.map((r) => r.y)) - padTop;
+      let y = Math.min(...rects.map((r) => r.y)) - padTop;
+      for (const edge of allLoopEdges) {
+        if (!memberIds.has(edge.from) || !memberIds.has(edge.to)) continue;
+        const rectFrom = cardRectMap.get(edge.from) ?? this.cardRect(byId.get(edge.from), board, graphIndex);
+        const rectTo = cardRectMap.get(edge.to) ?? this.cardRect(byId.get(edge.to), board, graphIndex);
+        const cycleCards = (graphIndex?.loopNodesByEdgeId?.get(edge.id) ?? []).filter((c) => memberIds.has(c.id));
+        const cycleRects = (cycleCards.length ? cycleCards : [byId.get(edge.from), byId.get(edge.to)]).map(
+          (c) => cardRectMap.get(c.id) ?? this.cardRect(c, board, graphIndex),
+        );
+        const geom = this.computeLoopEdgeGeometry(rectFrom, rectTo, cycleRects, cz);
+        const neededY = Math.round(geom.midY - loopBadgeHalf - loopTitleGap - pillH - titleTopInset);
+        if (neededY < y) y = neededY;
+      }
       const w = Math.max(...rects.map((r) => r.x + r.w)) + padX - x;
       const h = Math.max(...rects.map((r) => r.y + r.h)) + padBottom - y;
       if (x + w < -cullPad || x > stageW + cullPad || y + h < -cullPad || y > stageH + cullPad) continue;
@@ -3640,7 +3661,7 @@ export default class Canvas extends View {
           // Named frames behind everything else
           .children(
             board
-              ? this.renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search)
+              ? this.renderFrames(board, visibleCards, cardRectMap, t, stageW, stageH, space, impact, search, graphIndex)
               : [],
           )
           // Directed dependency curves (GPU paths)

@@ -26,7 +26,12 @@ GAP_Y = 28
 DAG_GAP_X = 76
 DAG_GAP_Y = 32
 COMPONENT_GAP_Y = 56
-FRAME_COMPONENT_GAP_Y = 96
+FRAME_PAD_X = 24
+FRAME_PAD_TOP = 44
+FRAME_PAD_BOTTOM = 22
+FRAME_MACRO_GAP_X = 96
+FRAME_MACRO_GAP_Y = 64
+LOOP_HEADROOM = 96
 VALID_TYPES = ("idea", "feature", "fix", "task", "check")
 VALID_STATUSES = ("todo", "doing", "done")
 VALID_PRIORITIES = ("low", "med", "high")
@@ -1035,11 +1040,20 @@ def cmd_move(args: argparse.Namespace) -> None:
     print(f"Moved #{card['code']} to ({card['x']}, {card['y']})")
 
 
-def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_x: int, start_y: int) -> tuple[int, int]:
-    id_set = {c["id"] for c in comp_cards}
-    out_adj: dict[str, list[str]] = {c["id"]: [] for c in comp_cards}
-    in_adj: dict[str, list[str]] = {c["id"]: [] for c in comp_cards}
-    for e in comp_edges:
+def layout_sugiyama_units(
+    units: list[dict],
+    unit_edges: list[dict],
+    start_x: int,
+    start_y: int,
+    gap_x: int,
+    gap_y: int,
+) -> tuple[dict[str, tuple[int, int]], int, int]:
+    if not units:
+        return {}, start_y, 0
+    id_set = {u["id"] for u in units}
+    out_adj: dict[str, list[str]] = {u["id"]: [] for u in units}
+    in_adj: dict[str, list[str]] = {u["id"]: [] for u in units}
+    for e in unit_edges:
         u, v = e.get("from"), e.get("to")
         if u not in id_set or v not in id_set or u == v:
             continue
@@ -1048,23 +1062,23 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
         if u not in in_adj[v]:
             in_adj[v].append(u)
 
-    def root_key(c: dict) -> tuple[int, str]:
-        return (-len(out_adj[c["id"]]), c.get("code", ""))
+    def root_key(u: dict) -> tuple[int, str]:
+        return (-len(out_adj[u["id"]]), u.get("code", ""))
 
-    indeg = {c["id"]: len(in_adj[c["id"]]) for c in comp_cards}
+    indeg = {u["id"]: len(in_adj[u["id"]]) for u in units}
     layer: dict[str, int] = {}
     visited: set[str] = set()
     q: deque[str] = deque()
-    for c in sorted(comp_cards, key=root_key):
-        if indeg[c["id"]] == 0:
-            layer[c["id"]] = 0
-            q.append(c["id"])
+    for u in sorted(units, key=root_key):
+        if indeg[u["id"]] == 0:
+            layer[u["id"]] = 0
+            q.append(u["id"])
 
-    while len(visited) < len(comp_cards):
+    while len(visited) < len(units):
         if not q:
             rem = sorted(
-                (c for c in comp_cards if c["id"] not in visited),
-                key=lambda c: (indeg[c["id"]], -len(out_adj[c["id"]]), c.get("code", "")),
+                (u for u in units if u["id"] not in visited),
+                key=lambda u: (indeg[u["id"]], -len(out_adj[u["id"]]), u.get("code", "")),
             )
             pick = rem[0]
             parent_layers = [layer[pid] for pid in in_adj[pick["id"]] if pid in layer]
@@ -1084,31 +1098,31 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
                 if indeg[v] == 0:
                     q.append(v)
 
-    for c in comp_cards:
-        cid = c["id"]
-        if not in_adj[cid] and out_adj[cid]:
-            min_child = min(layer.get(vid, 0) for vid in out_adj[cid])
+    for u in units:
+        uid = u["id"]
+        if not in_adj[uid] and out_adj[uid]:
+            min_child = min(layer.get(vid, 0) for vid in out_adj[uid])
             if min_child > 1:
-                layer[cid] = min_child - 1
+                layer[uid] = min_child - 1
 
-    min_l = min(layer.get(c["id"], 0) for c in comp_cards)
+    min_l = min(layer.get(u["id"], 0) for u in units)
     max_l = 0
-    for c in comp_cards:
-        l = layer.get(c["id"], 0) - min_l
-        layer[c["id"]] = l
+    for u in units:
+        l = layer.get(u["id"], 0) - min_l
+        layer[u["id"]] = l
         if l > max_l:
             max_l = l
 
-    # Expand long edges (> 1 layer) with virtual corridor nodes so cards never cover passing arrows.
+    # Expand long edges (> 1 layer) with virtual corridor nodes so units never cover passing arrows.
     corridor_height = 44
     nodes: dict[str, dict] = {}
     v_out: dict[str, list[str]] = {}
     v_in: dict[str, list[str]] = {}
-    for c in comp_cards:
-        cid = c["id"]
-        nodes[cid] = {"id": cid, "code": c.get("code", ""), "card": c, "is_dummy": False, "h": estimate_height(c)}
-        v_out[cid] = []
-        v_in[cid] = []
+    for u in units:
+        uid = u["id"]
+        nodes[uid] = {"id": uid, "code": u.get("code", ""), "unit": u, "is_dummy": False, "w": u["w"], "h": u["h"]}
+        v_out[uid] = []
+        v_in[uid] = []
 
     def add_v_edge(u: str, v: str) -> None:
         if v not in v_out[u]:
@@ -1117,19 +1131,21 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
             v_in[v].append(u)
 
     dummy_seq = 0
-    for c in comp_cards:
-        cid = c["id"]
-        lu = layer[cid]
-        for vid in out_adj[cid]:
+    for u in units:
+        uid = u["id"]
+        lu = layer[uid]
+        for vid in out_adj[uid]:
             lv = layer[vid]
-            if lv - lu <= 1:
-                add_v_edge(cid, vid)
+            if lv <= lu:
+                continue
+            if lv - lu == 1:
+                add_v_edge(uid, vid)
             else:
-                prev = cid
+                prev = uid
                 for ml in range(lu + 1, lv):
                     dummy_seq += 1
                     did = f"__dummy_{dummy_seq}"
-                    nodes[did] = {"id": did, "code": f"{c.get('code', '')}~{ml}", "card": None, "is_dummy": True, "h": corridor_height}
+                    nodes[did] = {"id": did, "code": f"{u.get('code', '')}~{ml}", "unit": None, "is_dummy": True, "w": 0, "h": corridor_height}
                     layer[did] = ml
                     v_out[did] = []
                     v_in[did] = []
@@ -1189,12 +1205,12 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
             top_cursor = desired[anchor["id"]] - anchor["h"] / 2.0
             for i in range(first_anchored - 1, -1, -1):
                 n = l_nodes[i]
-                y = top_cursor - DAG_GAP_Y - n["h"]
+                y = top_cursor - gap_y - n["h"]
                 pos_y[n["id"]] = y
                 top_cursor = y
 
         has_placed = first_anchored > 0
-        cursor = (pos_y[l_nodes[first_anchored - 1]["id"]] + l_nodes[first_anchored - 1]["h"] + DAG_GAP_Y) if has_placed else 0.0
+        cursor = (pos_y[l_nodes[first_anchored - 1]["id"]] + l_nodes[first_anchored - 1]["h"] + gap_y) if has_placed else 0.0
         start_idx = first_anchored if first_anchored > 0 else 0
 
         for i in range(start_idx, len(l_nodes)):
@@ -1208,7 +1224,7 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
             else:
                 y = cursor if has_placed else 0.0
             pos_y[nid] = y
-            cursor = y + h + DAG_GAP_Y
+            cursor = y + h + gap_y
             has_placed = True
 
     for l in range(max_l + 1):
@@ -1254,41 +1270,50 @@ def layout_flow_component(comp_cards: list[dict], comp_edges: list[dict], start_
                 desired[nid] = p_avg
         pack_layer(layers[l], desired)
 
-    min_y = min(pos_y.get(c["id"], 0.0) for c in comp_cards)
+    min_y = min(pos_y.get(u["id"], 0.0) for u in units)
+    positions: dict[str, tuple[int, int]] = {}
+    cur_x = snap(start_x)
     max_bottom = start_y
-    step_x = CARD_WIDTH + DAG_GAP_X
     for l in range(max_l + 1):
-        x = snap(start_x + l * step_x)
+        layer_w = max((n["w"] for n in layers[l] if not n["is_dummy"]), default=0)
         prev_bottom = None
         for n in layers[l]:
             y = snap(start_y + (pos_y.get(n["id"], 0.0) - min_y))
-            if prev_bottom is not None and y < prev_bottom + DAG_GAP_Y:
-                y = snap(prev_bottom + DAG_GAP_Y)
+            if prev_bottom is not None and y < prev_bottom + gap_y:
+                y = snap(prev_bottom + gap_y)
             prev_bottom = y + n["h"]
-            if not n["is_dummy"] and n["card"] is not None:
-                n["card"]["x"] = x
-                n["card"]["y"] = y
+            if not n["is_dummy"] and n["unit"] is not None:
+                positions[n["unit"]["id"]] = (cur_x, y)
                 if prev_bottom > max_bottom:
                     max_bottom = prev_bottom
+        cur_x = snap(cur_x + layer_w + gap_x)
 
-    return max_bottom, max_l + 1
+    return positions, max_bottom, max_l + 1
 
 
-def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
-    cards = [c for c in board["cards"] if bool(c.get("archived")) == show_archived]
-    valid = {c["id"] for c in cards}
+def connected_components(
+    cards: list[dict],
+    live_edges: list[dict],
+    frames: list[dict] | None = None,
+) -> tuple[list[list[dict]], list[dict]]:
     by_id = {c["id"]: c for c in cards}
-    edges = [e for e in dep_edges(board) if e.get("from") in valid and e.get("to") in valid and e.get("from") != e.get("to")]
-    has_loops = any(e.get("from") in valid and e.get("to") in valid for e in loop_edges(board))
-    has_frames = any(
-        isinstance(f, dict) and any(cid in valid for cid in (f.get("cardIds") or []))
-        for f in board_frames(board)
-    )
-
     undir: dict[str, set[str]] = {c["id"]: set() for c in cards}
-    for e in edges:
-        undir[e["from"]].add(e["to"])
-        undir[e["to"]].add(e["from"])
+    framed_ids: set[str] = set()
+    for e in live_edges:
+        u, v = e.get("from"), e.get("to")
+        if u not in by_id or v not in by_id or u == v:
+            continue
+        undir[u].add(v)
+        undir[v].add(u)
+    for f in frames or []:
+        if not isinstance(f, dict):
+            continue
+        members = [cid for cid in (f.get("cardIds") or []) if cid in by_id]
+        for cid in members:
+            framed_ids.add(cid)
+        for cid in members[1:]:
+            undir[members[0]].add(cid)
+            undir[cid].add(members[0])
 
     seen: set[str] = set()
     connected: list[list[dict]] = []
@@ -1297,7 +1322,7 @@ def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
         cid = c["id"]
         if cid in seen:
             continue
-        if not undir[cid]:
+        if not undir[cid] and cid not in framed_ids:
             seen.add(cid)
             isolated.append(c)
             continue
@@ -1312,18 +1337,200 @@ def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
                     seen.add(nxt)
                     stack.append(nxt)
         connected.append(comp)
-
     connected.sort(key=lambda comp: (-len(comp), min(c.get("code", "") for c in comp)))
+    return connected, isolated
 
-    cur_y = 72 if has_loops else (56 if has_frames else 16)
-    comp_gap = FRAME_COMPONENT_GAP_Y if has_frames else COMPONENT_GAP_Y
+
+def compute_frame_top_pad(
+    member_cards: list[dict],
+    internal_loops: list[dict],
+    local_pos: dict[str, tuple[int, int]],
+) -> int:
+    pad_top = snap(FRAME_PAD_TOP)
+    if not internal_loops or not member_cards:
+        return pad_top
+    ys = [local_pos[c["id"]][1] for c in member_cards if c["id"] in local_pos]
+    if not ys:
+        return pad_top
+    min_card_y = min(ys)
+    for e in internal_loops:
+        p_from = local_pos.get(e.get("from", ""))
+        p_to = local_pos.get(e.get("to", ""))
+        if not p_from or not p_to:
+            continue
+        lo_x = min(p_from[0], p_to[0])
+        hi_x = max(p_from[0], p_to[0])
+        cycle_top = min(p_from[1], p_to[1])
+        for c in member_cards:
+            p = local_pos.get(c["id"])
+            if p and lo_x <= p[0] <= hi_x and p[1] < cycle_top:
+                cycle_top = p[1]
+        span_x = abs(p_to[0] - p_from[0])
+        arch_lift = max(54.0, min(148.0, 56.0 + span_x * 0.16))
+        mid_y = 0.125 * (p_from[1] + p_to[1] - 2) + 0.75 * (cycle_top - arch_lift)
+        needed = math.ceil((min_card_y - mid_y) + 52)
+        if needed > pad_top:
+            pad_top = needed
+    return snap(pad_top)
+
+
+def layout_frame_unit(
+    frame: dict,
+    member_cards: list[dict],
+    internal_edges: list[dict],
+    internal_loops: list[dict],
+) -> dict:
+    sub_connected, sub_isolated = connected_components(member_cards, internal_edges)
+    local_pos: dict[str, tuple[int, int]] = {}
+    cur_y = 0
+    max_cols = 1
+    for i, sub in enumerate(sub_connected):
+        sub_ids = {c["id"] for c in sub}
+        sub_edges = [e for e in internal_edges if e.get("from") in sub_ids and e.get("to") in sub_ids]
+        sub_has_loop = any(e.get("from") in sub_ids and e.get("to") in sub_ids for e in internal_loops)
+        if i > 0 and sub_has_loop:
+            cur_y = snap(cur_y + LOOP_HEADROOM)
+        units = [{"id": c["id"], "code": c.get("code", ""), "w": CARD_WIDTH, "h": estimate_height(c)} for c in sub]
+        pos, max_bottom, cols = layout_sugiyama_units(units, sub_edges, 0, cur_y, DAG_GAP_X, DAG_GAP_Y)
+        local_pos.update(pos)
+        max_cols = max(max_cols, cols)
+        cur_y = snap(max_bottom + DAG_GAP_Y)
+
+    if sub_isolated:
+        cols = max(1, min(max(max_cols, 3), len(sub_isolated)))
+        col_y = [cur_y] * cols
+        for c in sorted(sub_isolated, key=lambda item: item.get("code", "")):
+            best = min(range(cols), key=lambda idx: col_y[idx])
+            x = snap(best * (CARD_WIDTH + GAP_X))
+            y = snap(col_y[best])
+            local_pos[c["id"]] = (x, y)
+            col_y[best] = y + estimate_height(c) + GAP_Y
+
+    min_x = min(local_pos[c["id"]][0] for c in member_cards)
+    min_y = min(local_pos[c["id"]][1] for c in member_cards)
+    max_x = max(local_pos[c["id"]][0] + CARD_WIDTH for c in member_cards)
+    max_y = max(local_pos[c["id"]][1] + estimate_height(c) for c in member_cards)
+
+    pad_top = compute_frame_top_pad(member_cards, internal_loops, local_pos)
+    rel_pos = {
+        c["id"]: (snap(FRAME_PAD_X + (local_pos[c["id"]][0] - min_x)), snap(pad_top + (local_pos[c["id"]][1] - min_y)))
+        for c in member_cards
+    }
+    min_code = min((c.get("code", "") for c in member_cards), default=frame.get("id") or "")
+    return {
+        "id": frame["id"],
+        "code": min_code,
+        "cards": member_cards,
+        "w": snap((max_x - min_x) + FRAME_PAD_X * 2),
+        "h": snap((max_y - min_y) + pad_top + FRAME_PAD_BOTTOM),
+        "rel_pos": rel_pos,
+    }
+
+
+def layout_flow_component(
+    comp_cards: list[dict],
+    comp_edges: list[dict],
+    start_x: int,
+    start_y: int,
+    frames: list[dict] | None = None,
+    comp_loops: list[dict] | None = None,
+) -> tuple[int, int]:
+    comp_ids = {c["id"] for c in comp_cards}
+    card_to_frame: dict[str, str] = {}
+    active_frames: list[tuple[dict, set[str]]] = []
+    for f in frames or []:
+        if not isinstance(f, dict):
+            continue
+        members = [cid for cid in (f.get("cardIds") or []) if cid in comp_ids]
+        if not members:
+            continue
+        active_frames.append((f, set(members)))
+        for cid in members:
+            card_to_frame[cid] = f["id"]
+
+    if not active_frames:
+        units = [{"id": c["id"], "code": c.get("code", ""), "w": CARD_WIDTH, "h": estimate_height(c)} for c in comp_cards]
+        positions, max_bottom, cols = layout_sugiyama_units(units, comp_edges, start_x, start_y, DAG_GAP_X, DAG_GAP_Y)
+        for c in comp_cards:
+            if c["id"] in positions:
+                c["x"], c["y"] = positions[c["id"]]
+        return max_bottom, cols
+
+    by_id = {c["id"]: c for c in comp_cards}
+    macro_units: list[dict] = []
+    unit_id_by_card: dict[str, str] = {}
+    for frame, member_ids in active_frames:
+        member_cards = [by_id[cid] for cid in member_ids if cid in by_id]
+        internal_edges = [e for e in comp_edges if e.get("from") in member_ids and e.get("to") in member_ids]
+        internal_loops = [e for e in (comp_loops or []) if e.get("from") in member_ids and e.get("to") in member_ids]
+        unit = layout_frame_unit(frame, member_cards, internal_edges, internal_loops)
+        macro_units.append(unit)
+        for c in member_cards:
+            unit_id_by_card[c["id"]] = unit["id"]
+
+    for c in comp_cards:
+        if c["id"] in card_to_frame:
+            continue
+        macro_units.append({
+            "id": c["id"],
+            "code": c.get("code", ""),
+            "cards": [c],
+            "w": CARD_WIDTH,
+            "h": estimate_height(c),
+            "rel_pos": {c["id"]: (0, 0)},
+        })
+        unit_id_by_card[c["id"]] = c["id"]
+
+    macro_edges: list[dict] = []
+    seen_macro: set[tuple[str, str]] = set()
+    for e in comp_edges:
+        u = unit_id_by_card.get(e.get("from", ""))
+        v = unit_id_by_card.get(e.get("to", ""))
+        if not u or not v or u == v or (u, v) in seen_macro:
+            continue
+        seen_macro.add((u, v))
+        macro_edges.append({"from": u, "to": v})
+
+    positions, max_bottom, cols = layout_sugiyama_units(
+        macro_units, macro_edges, start_x, start_y, FRAME_MACRO_GAP_X, FRAME_MACRO_GAP_Y
+    )
+    for unit in macro_units:
+        base = positions.get(unit["id"])
+        if not base:
+            continue
+        bx, by = base
+        for c in unit["cards"]:
+            dx, dy = unit["rel_pos"].get(c["id"], (0, 0))
+            c["x"] = snap(bx + dx)
+            c["y"] = snap(by + dy)
+    return max_bottom, cols
+
+
+def arrange_by_deps(board: dict, show_archived: bool = False) -> None:
+    cards = [c for c in board["cards"] if bool(c.get("archived")) == show_archived]
+    valid = {c["id"] for c in cards}
+    edges = [e for e in dep_edges(board) if e.get("from") in valid and e.get("to") in valid and e.get("from") != e.get("to")]
+    loops = [e for e in loop_edges(board) if e.get("from") in valid and e.get("to") in valid and e.get("from") != e.get("to")]
+    frames = board_frames(board)
+    connected, isolated = connected_components(cards, edges, frames)
+
+    has_unframed_loop = any(
+        not any(isinstance(f, dict) and e.get("from") in (f.get("cardIds") or []) and e.get("to") in (f.get("cardIds") or []) for f in frames)
+        for e in loops
+    )
+    cur_y = 72 if has_unframed_loop else 16
     max_cols = 2
     for comp in connected:
         comp_ids = {c["id"] for c in comp}
         comp_edges = [e for e in edges if e.get("from") in comp_ids and e.get("to") in comp_ids]
-        max_bottom, cols = layout_flow_component(comp, comp_edges, 16, cur_y)
+        comp_loops = [e for e in loops if e.get("from") in comp_ids and e.get("to") in comp_ids]
+        max_bottom, cols = layout_flow_component(comp, comp_edges, 16, cur_y, frames, comp_loops)
         max_cols = max(max_cols, cols)
-        cur_y = snap(max_bottom + comp_gap)
+        comp_has_frame = any(
+            isinstance(f, dict) and any(cid in comp_ids for cid in (f.get("cardIds") or []))
+            for f in frames
+        )
+        cur_y = snap(max_bottom + (FRAME_MACRO_GAP_Y if comp_has_frame else COMPONENT_GAP_Y))
 
     if isolated:
         cols = max(1, min(max_cols, len(isolated)))
@@ -1350,7 +1557,11 @@ def cmd_arrange(args: argparse.Namespace) -> None:
     if mode == "auto":
         valid_ids = {c["id"] for c in cards}
         has_edges = any(e.get("from") in valid_ids and e.get("to") in valid_ids for e in board["edges"])
-        mode = "deps" if has_edges else "none"
+        has_frames = any(
+            isinstance(f, dict) and any(cid in valid_ids for cid in (f.get("cardIds") or []))
+            for f in board_frames(board)
+        )
+        mode = "deps" if has_edges else ("frame" if has_frames else "none")
 
     step_x = CARD_WIDTH + GAP_X
     if mode == "deps":
