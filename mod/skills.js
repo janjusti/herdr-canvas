@@ -20,6 +20,7 @@ import {
 import {
   formatSkillReference,
   enqueuePanelAction,
+  isDetachedWindow,
   withAlpha,
 } from "./store.js";
 
@@ -252,6 +253,16 @@ function runSkillChoice(p, skill, pasteToTerminal, cx) {
   if (!skill) return;
   const space = spaces().find((s) => s.id === p.spaceId) ?? spaces().find((s) => s.active);
   if (pasteToTerminal) {
+    if (isDetachedWindow()) {
+      enqueuePanelAction({
+        kind: "pasteSkill",
+        space,
+        target: { pane: null, terminal: null, label: "janela principal" },
+        skill,
+      });
+      closeOverlay(p.overlay);
+      return;
+    }
     const target = resolveFocusedTerminalTarget(space);
     if (target) {
       enqueuePanelAction({ kind: "pasteSkill", space, target, skill });

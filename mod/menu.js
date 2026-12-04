@@ -18,6 +18,7 @@ import {
   enqueuePanelAction,
   buildLiveAgentMap,
   unassignCardAgent,
+  isDetachedWindow,
 } from "./store.js";
 
 function menuSelection(board, card, rawIds) {
@@ -111,6 +112,17 @@ export function runMenuChoice(view, p, itemId, cx) {
       });
       break;
     case "paste": {
+      if (isDetachedWindow()) {
+        enqueuePanelAction({
+          kind: "pasteCard",
+          space,
+          board,
+          card,
+          target: { pane: null, terminal: null, label: "janela principal" },
+        });
+        closeOverlay(p.overlay);
+        break;
+      }
       const f = focused();
       const activeTab = space.tabs?.find((t) => t.active);
       const tabPanes = panes().filter((pn) => pn.tab === activeTab?.id && pn.terminal);

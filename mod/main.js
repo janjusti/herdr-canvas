@@ -1,8 +1,7 @@
 // Space Canvas panel: spatial 2D card board per space with right-drag-to-terminal references.
-import * as fs from "fs/promises";
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking, window as appWindow } from "herdr";
+import { spaces, theme, settings, props, openOverlay, closeOverlay, watchFolder, notify, checking, setWindowTitle, window as appWindow } from "herdr";
 import {
   CARD_WIDTH,
   GRID_SNAP,
@@ -46,6 +45,10 @@ import {
   estimateCardHeight,
   boardsDir,
   cardDirForBoard,
+  ensureCanvasDir,
+  getPrimaryAppHome,
+  setPrimaryAppHome,
+  setDetachedWindow,
   formatCardReference,
   syncCardMarkdown,
   syncExternalMarkdownChanges,
@@ -61,6 +64,13 @@ import { initEditor, renderEditor } from "./editor.js";
 import { initMenu, renderMenu } from "./menu.js";
 import { initTemplates, renderTemplates } from "./templates.js";
 import { initSkills, renderSkills } from "./skills.js";
+import {
+  isPopoutRunning,
+  launchPopoutWindow,
+  popoutHomeFor,
+  readMainWindowActiveSpace,
+  redockToMainWindow,
+} from "./popout.js";
 import { initFrameEditor, renderFrameEditor } from "./frame_editor.js";
 import { initLoopEditor, renderLoopEditor } from "./loop_editor.js";
 
@@ -375,7 +385,22 @@ export default class Canvas extends View {
     }
 
     this.isFullscreen = Boolean(p.fullscreen);
+    this.isDetached = Boolean(p.detached);
+    this.followMainSpace = true;
+    this.syncedSpaceId = null;
+    this.mainSyncTimer = null;
+    this.mainSyncInFlight = false;
+    this.popoutBusy = false;
+    this.popoutActive = false;
+    this.popoutStatusTimer = null;
+    this.popoutStatusInFlight = false;
     this.overlayId = p.overlay ?? null;
+    if (this.isDetached) {
+      setDetachedWindow(true);
+      if (p.primaryHome) setPrimaryAppHome(p.primaryHome);
+    } else if (!this.isFullscreen) {
+      setDetachedWindow(false);
+    }
     this.spaceId = null;
     this.selectedIds = new Set();
     this.filterType = p.filterType ?? "all";
@@ -430,7 +455,12 @@ export default class Canvas extends View {
     }
     this.startBoardsWatch(cx);
     this.startStoreListener(cx);
-    const active = spaces().find((s) => s.active);
+    if (this.isDetached) {
+      this.startMainSpaceSync(cx);
+    } else if (!this.isFullscreen) {
+      this.startPopoutStatusPoll(cx);
+    }
+    const active = this.resolveTargetSpace();
     if (active) this.switchSpace(active, cx);
   }
 
@@ -460,6 +490,10 @@ export default class Canvas extends View {
     this.panSaveTimer = null;
     this.pendingDragNotifyTimer?.cancel?.();
     this.pendingDragNotifyTimer = null;
+    this.mainSyncTimer?.cancel?.();
+    this.mainSyncTimer = null;
+    this.popoutStatusTimer?.cancel?.();
+    this.popoutStatusTimer = null;
     this.stopWatch();
     this.stopBoardsWatch();
     this.titleInput?.release();
@@ -579,6 +613,87 @@ export default class Canvas extends View {
     this.boardsWatch = null;
   }
 
+  resolveTargetSpace() {
+    const all = spaces();
+    if (this.isDetached) {
+      if (this.syncedSpaceId) {
+        const synced = all.find((s) => s.id === this.syncedSpaceId);
+        if (synced) return synced;
+      }
+      return all.find((s) => s.active) ?? all[0] ?? null;
+    }
+    return all.find((s) => s.active) ?? null;
+  }
+
+  pollMainActiveSpace(cx) {
+    if (!this.alive || !this.isDetached || !this.followMainSpace || this.mainSyncInFlight) return;
+    if (appWindow()?.visible === false) return;
+    this.mainSyncInFlight = true;
+    cx.spawn(async (cx) => {
+      try {
+        const info = await readMainWindowActiveSpace(getPrimaryAppHome());
+        if (!this.alive || !this.followMainSpace || !info?.spaceId) return;
+        if (info.spaceId !== this.syncedSpaceId) {
+          this.syncedSpaceId = info.spaceId;
+          const next = spaces().find((s) => s.id === info.spaceId);
+          if (next) this.switchSpace(next, cx);
+          cx.notify();
+        }
+      } finally {
+        this.mainSyncInFlight = false;
+      }
+    });
+  }
+
+  startMainSpaceSync(cx) {
+    if (checking() || !this.isDetached || this.mainSyncTimer) return;
+    this.pollMainActiveSpace(cx);
+    this.mainSyncTimer = cx.timer.every(450, (cx) => {
+      this.pollMainActiveSpace(cx);
+    });
+  }
+
+  pollPopoutStatus(cx) {
+    if (!this.alive || this.isDetached || this.isFullscreen || this.popoutStatusInFlight) return;
+    if (appWindow()?.visible === false) return;
+    this.popoutStatusInFlight = true;
+    cx.spawn(async (cx) => {
+      try {
+        const running = await isPopoutRunning(popoutHomeFor(getPrimaryAppHome()));
+        if (this.alive && running !== this.popoutActive) {
+          this.popoutActive = running;
+          cx.notify();
+        }
+      } finally {
+        this.popoutStatusInFlight = false;
+      }
+    });
+  }
+
+  startPopoutStatusPoll(cx) {
+    if (checking() || this.isDetached || this.isFullscreen || this.popoutStatusTimer) return;
+    this.pollPopoutStatus(cx);
+    this.popoutStatusTimer = cx.timer.every(4000, (cx) => {
+      this.pollPopoutStatus(cx);
+    });
+  }
+
+  launchDetachedWindow(cx) {
+    if (this.popoutBusy || checking()) return;
+    this.popoutBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await launchPopoutWindow(getPrimaryAppHome());
+        if (this.alive && res?.ok) {
+          this.popoutActive = true;
+          cx.notify();
+        }
+      } finally {
+        this.popoutBusy = false;
+      }
+    });
+  }
+
   startBoardsWatch(cx) {
     if (checking() || this.boardsWatch) return;
     const dir = boardsDir();
@@ -586,7 +701,7 @@ export default class Canvas extends View {
     this.boardsWatch = watch;
     cx.spawn(async (cx) => {
       try {
-        await fs.mkdir(dir, { recursive: true });
+        await ensureCanvasDir(dir);
         while (this.boardsWatch === watch) {
           watch.pending = watchFolder(dir);
           const paths = await watch.pending;
@@ -605,6 +720,9 @@ export default class Canvas extends View {
   switchSpace(space, cx) {
     if (!space?.id || this.spaceId === space.id) return;
     this.spaceId = space.id;
+    if (this.isDetached && !checking()) {
+      setWindowTitle(`Herdr Canvas — ${space.name || space.id}`);
+    }
     this.selectedIds.clear();
     this.viewArchived = false;
     this.cardDrag = null;
@@ -2654,7 +2772,7 @@ export default class Canvas extends View {
         );
     }
 
-    const space = spaces().find((s) => s.active);
+    const space = this.resolveTargetSpace();
     if (space && space.id !== this.spaceId && !checking()) {
       this.switchSpace(space, cx);
     }
@@ -2786,10 +2904,10 @@ export default class Canvas extends View {
         .child(label);
 
     return v_flex()
-      .id(this.isFullscreen ? "canvas-root-fullscreen" : "canvas-root")
+      .id(this.isFullscreen ? "canvas-root-fullscreen" : this.isDetached ? "canvas-root-detached" : "canvas-root")
       .size_full()
       .min_h(0)
-      .when(!this.isFullscreen, (el) =>
+      .when(!this.isFullscreen && !this.isDetached, (el) =>
         el
           .rounded(10)
           .border_1()
@@ -3183,14 +3301,14 @@ export default class Canvas extends View {
         h_flex()
           .h(42)
           .flex_none()
-          .px(12)
-          .gap(7)
+          .px(this.isDetached || this.isFullscreen ? 12 : 10)
+          .gap(this.isDetached || this.isFullscreen ? 7 : 5)
           .items_center()
           .border_b(1)
           .border_color(t.border)
           .child(svg("mods/canvas/canvas.svg").size(14).flex_none().text_color(t.muted))
           .child(div().font_semibold().child("Canvas"))
-          .when(Boolean(space?.name), (el) =>
+          .when(Boolean(space?.name) && !this.isDetached, (el) =>
             el.child(
               div()
                 .max_w(110)
@@ -3205,23 +3323,103 @@ export default class Canvas extends View {
                 .child(space.name),
             ),
           )
+          .when(Boolean(space?.name) && this.isDetached, (el) =>
+            el.child(
+              h_flex()
+                .id("canvas-space-follow")
+                .h(22)
+                .px(6)
+                .gap(4)
+                .flex_none()
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(this.followMainSpace ? t.border : withAlpha(t.accent, "88"))
+                .bg(this.followMainSpace ? t.raised : withAlpha(t.accent, "1c"))
+                .text_size(10.5)
+                .text_color(this.followMainSpace ? t.foreground : t.accent)
+                .cursor_pointer()
+                .hover((s) => s.bg(this.followMainSpace ? t.hover : withAlpha(t.accent, "28")))
+                .tooltip(
+                  this.followMainSpace
+                    ? `Seguindo space ativo da janela principal (${space.name}) · Clique p/ fixar neste space`
+                    : `Fixado em ${space.name} · Clique p/ voltar a seguir a janela principal`,
+                )
+                .on_click((_e, cx) => {
+                  this.followMainSpace = !this.followMainSpace;
+                  if (!this.followMainSpace && space?.id) {
+                    this.syncedSpaceId = space.id;
+                  } else if (this.followMainSpace) {
+                    this.pollMainActiveSpace(cx);
+                  }
+                  cx.notify();
+                })
+                .child(
+                  svg("mods/canvas/pin.svg")
+                    .size(11)
+                    .flex_none()
+                    .text_color(this.followMainSpace ? t.dim : t.accent),
+                )
+                .child(div().max_w(160).truncate().child(space.name))
+                .child(
+                  div()
+                    .flex_none()
+                    .text_size(9.5)
+                    .text_color(this.followMainSpace ? t.dim : t.accent)
+                    .child(this.followMainSpace ? "· seguindo" : "· fixo"),
+                ),
+            ),
+          )
           .when(openCount > 0, (el) =>
             el.child(div().text_size(11).text_color(t.dim).child(String(openCount))),
           )
           .child(div().flex_1())
-          .child(
-            smallBtn(
-              "canvas-fullscreen",
-              svg(this.isFullscreen ? "mods/canvas/compress.svg" : "mods/canvas/expand.svg")
-                .size(13)
-                .text_color(this.isFullscreen ? t.accent : t.muted),
-              this.isFullscreen
-                ? "Sair da tela cheia (Esc)"
-                : "Expandir canvas em tela cheia",
-              (_e, cx) => {
-                this.toggleFullscreen(cx);
-              },
-            ).when(this.isFullscreen, (el) => el.bg(withAlpha(t.accent, "20"))),
+          .when(this.isDetached, (el) =>
+            el.child(
+              smallBtn(
+                "canvas-redock",
+                svg("mods/canvas/dock.svg").size(13).flex_none().text_color(t.muted),
+                "Reacoplar Canvas no painel da janela principal",
+                (_e, cx) => {
+                  cx.spawn(async () => {
+                    await redockToMainWindow(getPrimaryAppHome());
+                  });
+                },
+              ),
+            ),
+          )
+          .when(!this.isDetached && !this.isFullscreen, (el) =>
+            el.child(
+              smallBtn(
+                "canvas-popout",
+                svg("mods/canvas/popout.svg")
+                  .size(13)
+                  .flex_none()
+                  .text_color(this.popoutActive ? t.accent : t.muted),
+                this.popoutActive
+                  ? "Janela flutuante do Canvas aberta · Clique p/ focar"
+                  : "Desacoplar em janela GPUI independente (multi-monitor)",
+                (_e, cx) => {
+                  this.launchDetachedWindow(cx);
+                },
+              ).when(this.popoutActive, (btn) => btn.bg(withAlpha(t.accent, "20"))),
+            ),
+          )
+          .when(!this.isDetached, (el) =>
+            el.child(
+              smallBtn(
+                "canvas-fullscreen",
+                svg(this.isFullscreen ? "mods/canvas/compress.svg" : "mods/canvas/expand.svg")
+                  .size(13)
+                  .text_color(this.isFullscreen ? t.accent : t.muted),
+                this.isFullscreen
+                  ? "Sair da tela cheia (Esc)"
+                  : "Expandir canvas em tela cheia",
+                (_e, cx) => {
+                  this.toggleFullscreen(cx);
+                },
+              ).when(this.isFullscreen, (el) => el.bg(withAlpha(t.accent, "20"))),
+            ),
           )
           .child(
             smallBtn(

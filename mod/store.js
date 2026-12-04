@@ -1,6 +1,13 @@
 // Shared state, persistence, Markdown card sync, and right-drag bridge for Canvas.
 import * as fs from "fs/promises";
 import { appHome, home, spaces, panes, focused, agents, terminals, run, exec, closeOverlay, notify, setShared, shared, checking } from "herdr";
+import {
+  focusAgentInMainWindow,
+  mkdirExternal,
+  pasteTextToMainWindowTerminal,
+  unlinkExternal,
+  writeExternalTextAtomic,
+} from "./popout.js";
 
 export const DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");
 const STORE_SYM = Symbol.for("herdr.canvas.store.v1");
@@ -374,12 +381,53 @@ export function spaceKey(spaceId) {
   return String(spaceId ?? "default").replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+export function setPrimaryAppHome(path) {
+  const st = storeState();
+  st.primaryAppHome = path ? String(path).replace(/\/+$/, "") : null;
+}
+
+export function getPrimaryAppHome() {
+  return storeState().primaryAppHome || appHome();
+}
+
+export function setDetachedWindow(flag) {
+  storeState().detachedWindow = Boolean(flag);
+}
+
+export function isDetachedWindow() {
+  return Boolean(storeState().detachedWindow);
+}
+
+export async function ensureCanvasDir(dirPath) {
+  if (isDetachedWindow()) {
+    await mkdirExternal(dirPath);
+    return;
+  }
+  await fs.mkdir(dirPath, { recursive: true });
+}
+
+async function writeCanvasTextFile(filePath, content) {
+  if (isDetachedWindow()) {
+    await writeExternalTextAtomic(filePath, content);
+    return;
+  }
+  await fs.writeFile(filePath, content, "utf8");
+}
+
+async function unlinkCanvasFile(filePath) {
+  if (isDetachedWindow()) {
+    await unlinkExternal(filePath);
+    return;
+  }
+  await fs.unlink(filePath);
+}
+
 export function boardsDir() {
-  return `${appHome()}/data/canvas/boards`;
+  return `${getPrimaryAppHome()}/data/canvas/boards`;
 }
 
 export function cardsRootDir() {
-  return `${appHome()}/data/canvas/cards`;
+  return `${getPrimaryAppHome()}/data/canvas/cards`;
 }
 
 export function boardFilePath(spaceId) {
@@ -395,7 +443,7 @@ export function cardMarkdownPath(board, card) {
 }
 
 export function canvasImagesScriptPath() {
-  return `${appHome()}/mods/canvas/canvas_images.py`;
+  return `${getPrimaryAppHome()}/mods/canvas/canvas_images.py`;
 }
 
 export async function pasteImageFromClipboard(board, space, prefix, num) {
@@ -407,7 +455,7 @@ export async function pasteImageFromClipboard(board, space, prefix, num) {
         canvasImagesScriptPath(),
         "paste",
         "--app-home",
-        appHome(),
+        getPrimaryAppHome(),
         "--space-slug",
         board.spaceSlug || "space",
         "--space-folder",
@@ -435,7 +483,7 @@ export async function attachImageFiles(board, space, prefix, num, paths) {
         canvasImagesScriptPath(),
         "attach",
         "--app-home",
-        appHome(),
+        getPrimaryAppHome(),
         "--space-slug",
         board.spaceSlug || "space",
         "--space-folder",
@@ -468,7 +516,7 @@ export async function ensureImagePreview(board, img) {
         canvasImagesScriptPath(),
         "sync-preview",
         "--app-home",
-        appHome(),
+        getPrimaryAppHome(),
         "--space-slug",
         board.spaceSlug || "space",
         "--src",
@@ -491,7 +539,7 @@ export async function ensureImagePreview(board, img) {
 
 export async function removeImageFiles(images, keepPaths = null) {
   if (!images?.length || checking()) return;
-  const root = appHome();
+  const root = getPrimaryAppHome();
   const toDelete = new Set();
   for (const img of images) {
     if (!img) continue;
@@ -504,7 +552,7 @@ export async function removeImageFiles(images, keepPaths = null) {
     }
   }
   for (const file of toDelete) {
-    await fs.unlink(file).catch(() => {});
+    await unlinkCanvasFile(file).catch(() => {});
   }
 }
 
@@ -1083,10 +1131,10 @@ export async function saveBoard(board, space) {
   const st = storeState();
   board.spaceName = space?.name || board.spaceName;
   st.boards.set(board.spaceId, board);
-  await fs.mkdir(boardsDir(), { recursive: true });
+  await ensureCanvasDir(boardsDir());
   const file = boardFilePath(board.spaceId);
   (st.lastSelfBoardWrite ??= new Map()).set(file, Date.now());
-  await fs.writeFile(file, JSON.stringify(board, null, 2), "utf8");
+  await writeCanvasTextFile(file, JSON.stringify(board, null, 2));
   bumpCanvasRev();
 }
 
@@ -1108,10 +1156,10 @@ export async function syncCardMarkdown(board, card, space) {
   const st = storeState();
   const dir = cardDirForBoard(board);
   const file = cardMarkdownPath(board, card);
-  await fs.mkdir(dir, { recursive: true });
+  await ensureCanvasDir(dir);
   st.lastSelfWrite.set(file, Date.now());
   const md = renderCardMarkdown(board, card, space);
-  await fs.writeFile(file, md, "utf8");
+  await writeCanvasTextFile(file, md);
   return file;
 }
 
@@ -1119,7 +1167,7 @@ export async function removeCardMarkdown(board, card) {
   if (!board || !card || checking()) return;
   const file = cardMarkdownPath(board, card);
   try {
-    await fs.unlink(file);
+    await unlinkCanvasFile(file);
   } catch {
     // Ignore if already absent.
   }
@@ -1398,6 +1446,10 @@ export function buildLiveAgentMap() {
 
 // Sub-agents without a pane can only be peeked. Leaves fullscreen first so the terminal shows.
 export function focusAgentTerminal(address, hasPane) {
+  if (isDetachedWindow()) {
+    focusAgentInMainWindow(getPrimaryAppHome(), address, hasPane);
+    return;
+  }
   const overlayId = getFullscreenOverlayId();
   if (overlayId) {
     setFullscreenOverlayId(null);
@@ -2489,6 +2541,25 @@ export function resolveTerminalPaneAt(pos, panelBounds) {
 export function pasteCardReferenceToPane(space, board, card, targetPane, cx) {
   const refText = formatCardReference(board, card);
   const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
+  if (isDetachedWindow()) {
+    cx.spawn(async (cx) => {
+      try {
+        const live = getCachedBoard(space);
+        const fresh = live?.cards.find((c) => c.id === card.id);
+        await syncCardMarkdown(fresh ? live : board, fresh ?? card, space);
+      } catch {
+        // Best-effort markdown sync before paste.
+      }
+      pasteTextToMainWindowTerminal(
+        getPrimaryAppHome(),
+        refText,
+        `Card #${card.code} referenciado`,
+        card.title,
+        cx,
+      );
+    });
+    return;
+  }
   cx.spawn(async (cx) => {
     try {
       if (targetPane?.terminal) {
@@ -2522,6 +2593,16 @@ export function pasteSkillReferenceToPane(space, targetPane, cx, skill = null) {
   const slug = skill?.id || "herdr-canvas";
   const refText = formatSkillReference(space, skill);
   const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
+  if (isDetachedWindow()) {
+    pasteTextToMainWindowTerminal(
+      getPrimaryAppHome(),
+      refText,
+      `Skill ${slug} colada`,
+      slug === "herdr-canvas" ? (space?.name || "Canvas") : skill?.displayFile || slug,
+      cx,
+    );
+    return;
+  }
   cx.spawn(async (cx) => {
     cx.write_to_clipboard(refText);
     if (targetPane?.pane) {
