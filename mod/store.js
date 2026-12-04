@@ -520,13 +520,17 @@ export function formatCardReference(board, card) {
   return `[card #${card.code} · ${card.type} · "${safeTitle}" · ${mdPath}] `;
 }
 
-export function formatSkillReference(space) {
-  const skillPath = "~/.agents/skills/herdr-canvas/SKILL.md";
-  if (space?.id) {
-    const safeName = String(space.name || space.id).replace(/"/g, "'");
-    return `[herdr-canvas-skill · space: "${safeName}" (${space.id}) · ${skillPath}] `;
+export function formatSkillReference(space, skill = null) {
+  const slug = skill?.id || "herdr-canvas";
+  const skillPath = skill?.displayFile || `~/.agents/skills/${slug}/SKILL.md`;
+  if (slug === "herdr-canvas") {
+    if (space?.id) {
+      const safeName = String(space.name || space.id).replace(/"/g, "'");
+      return `[herdr-canvas-skill · space: "${safeName}" (${space.id}) · ${skillPath}] `;
+    }
+    return `[herdr-canvas-skill · ${skillPath}] `;
   }
-  return `[herdr-canvas-skill · ${skillPath}] `;
+  return `[skill ${slug} · ${skillPath}] `;
 }
 
 function yamlQuote(value) {
@@ -2514,8 +2518,9 @@ export function pasteCardReferenceToPane(space, board, card, targetPane, cx) {
   });
 }
 
-export function pasteSkillReferenceToPane(space, targetPane, cx) {
-  const refText = formatSkillReference(space);
+export function pasteSkillReferenceToPane(space, targetPane, cx, skill = null) {
+  const slug = skill?.id || "herdr-canvas";
+  const refText = formatSkillReference(space, skill);
   const targetLabel = targetPane?.label || targetPane?.terminal || "terminal";
   cx.spawn(async (cx) => {
     cx.write_to_clipboard(refText);
@@ -2527,8 +2532,8 @@ export function pasteSkillReferenceToPane(space, targetPane, cx) {
     await cx.sleep(40);
     run("terminal.paste");
     notify({
-      title: "Skill herdr-canvas colada",
-      body: `${space?.name || "Canvas"} → ${targetLabel}`,
+      title: `Skill ${slug} colada`,
+      body: `${slug === "herdr-canvas" ? (space?.name || "Canvas") : skill?.displayFile || slug} → ${targetLabel}`,
       level: "info",
       timeout: 2400,
     });

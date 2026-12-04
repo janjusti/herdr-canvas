@@ -47,7 +47,6 @@ import {
   boardsDir,
   cardDirForBoard,
   formatCardReference,
-  formatSkillReference,
   syncCardMarkdown,
   syncExternalMarkdownChanges,
   resolveTerminalPaneAt,
@@ -61,6 +60,7 @@ import {
 import { initEditor, renderEditor } from "./editor.js";
 import { initMenu, renderMenu } from "./menu.js";
 import { initTemplates, renderTemplates } from "./templates.js";
+import { initSkills, renderSkills, revealSkillInFileManager } from "./skills.js";
 import { initFrameEditor, renderFrameEditor } from "./frame_editor.js";
 import { initLoopEditor, renderLoopEditor } from "./loop_editor.js";
 
@@ -365,6 +365,10 @@ export default class Canvas extends View {
       initTemplates(this, p, cx);
       return;
     }
+    if (this.role === "skills") {
+      initSkills(this, p, cx);
+      return;
+    }
     if (this.role === "frame") {
       initFrameEditor(this, p, cx);
       return;
@@ -539,6 +543,12 @@ export default class Canvas extends View {
         for (const action of paused ? [] : drainPanelActions()) {
           if (action.kind === "pasteCard") {
             pasteCardReferenceToPane(action.space, action.board, action.card, action.target, cx);
+          } else if (action.kind === "pasteSkill") {
+            pasteSkillReferenceToPane(action.space, action.target, cx, action.skill);
+          } else if (action.kind === "revealSkillPath") {
+            cx.spawn(async () => {
+              await revealSkillInFileManager(action.skill);
+            });
           } else if (action.kind === "startConnect") {
             this.connectFromId = action.cardId;
             this.connectDrag = null;
@@ -735,6 +745,19 @@ export default class Canvas extends View {
         role: "templates",
         spaceId: space.id,
         viewportWidth: this.stageSize.width || this.size.width || 368,
+      },
+    });
+  }
+
+  openSkills(space, at) {
+    openOverlay({
+      mod: "canvas",
+      kind: "popup",
+      width: 320,
+      at,
+      props: {
+        role: "skills",
+        spaceId: space?.id ?? null,
       },
     });
   }
@@ -2589,6 +2612,7 @@ export default class Canvas extends View {
     if (this.role === "menu") return renderMenu(this, p);
     if (this.role === "loop") return renderLoopEditor(this, p);
     if (this.role === "templates") return renderTemplates(this, p);
+    if (this.role === "skills") return renderSkills(this, p);
     if (this.role === "frame") return renderFrameEditor(this, p);
 
     // Subscribe to shared rev so edits from editor/menu overlays refresh immediately.
@@ -3047,14 +3071,7 @@ export default class Canvas extends View {
           clearDragState();
           cx.notify();
           if (!wasActive) {
-            const ref = formatSkillReference(space);
-            cx.write_to_clipboard(ref);
-            notify({
-              title: "Skill herdr-canvas copiada",
-              body: "Cole no chat do agente ou arraste o botão para um terminal",
-              level: "info",
-              timeout: 2200,
-            });
+            this.openSkills(space, e.position);
           } else if (target) {
             pasteSkillReferenceToPane(space, target, cx);
           }
@@ -3138,14 +3155,7 @@ export default class Canvas extends View {
 
         if (kind === "skill") {
           if (!wasActive) {
-            const ref = formatSkillReference(space);
-            cx.write_to_clipboard(ref);
-            notify({
-              title: "Skill herdr-canvas copiada",
-              body: "Cole no chat do agente ou arraste o botão para um terminal",
-              level: "info",
-              timeout: 2200,
-            });
+            this.openSkills(space, e.position);
           } else if (target) {
             pasteSkillReferenceToPane(space, target, cx);
           }
@@ -3260,9 +3270,9 @@ export default class Canvas extends View {
               .text_size(11)
               .font_medium()
               .text_color(drag.active && drag.kind === "skill" ? t.accent : t.foreground)
-              .cursor_grab()
+              .cursor_pointer()
               .hover((s) => s.bg(t.hover))
-              .tooltip("Arraste (esq. ou dir.) para um terminal p/ enviar a skill herdr-canvas · Clique p/ copiar")
+              .tooltip("Skills do Canvas · Clique p/ escolher · Arraste para um terminal p/ colar a skill geral")
               .on_mouse_down("left", (e, cx) => {
                 cx.stop_propagation();
                 const d = getDragState();
@@ -3302,7 +3312,7 @@ export default class Canvas extends View {
                 cx.notify();
               })
               .child(svg("mods/canvas/sparkle.svg").size(12).flex_none().text_color(drag.active && drag.kind === "skill" ? t.accent : t.ansi2))
-              .child("Skill"),
+              .child("Skill ▾"),
           )
           .child(
             h_flex()

@@ -188,11 +188,51 @@ over flat card dumps:
 6. **Keep cards scannable**: concise title (<= 60 chars), brief body, and
    `- [ ]` checklists for multi-step cards so progress shows as `☑ done/total`.
 
+## Mandatory Card Directives (Qualidade embutida no fluxo)
+
+Embed quality protocols directly into card bodies during planning so every
+implementing or reviewing agent follows them automatically (not as an
+afterthought):
+
+1. **Cards with UI changes (`feature` / `task` / `fix`):** MUST include this
+   blockquote in the card body:
+
+   ```markdown
+   > **Paridade visual obrigatória:** leia e siga `~/.agents/skills/ui-visual-parity/SKILL.md` antes de implementar e durante o QA (extração por estados, controles sem vazamento de estilo padrão, varredura de irmãos e checklist das 5 dimensões).
+   ```
+
+2. **Cards with Backend / API / Test changes (`feature` / `task` / `fix`):**
+   MUST include this blockquote in the card body:
+
+   ```markdown
+   > **Disciplina de arquitetura backend e testes obrigatória:** leia e siga `~/.agents/skills/backend-architecture-discipline/SKILL.md` antes de implementar e durante a revisão (camadas limpas sem monolitos/ciclos, invariantes de segurança/escopo, disciplina de dados/concorrência, higiene de API e auditoria `prune-tests`).
+   ```
+
+   *(Full-stack cards touching both UI and backend MUST include both
+   blockquotes.)*
+
+3. **`check` cards (validation gates with loops):** MUST list the applicable
+   quality dimensions in their checklist and only run `herdr-canvas loop-pass`
+   after genuinely validating them:
+   - **UI gates:** real visual inspection against the prototype/screenshots in
+     stable state across all 5 dimensions of `ui-visual-parity` (Geometry &
+     Surfaces, Controls & Brand Color, Popovers/Menus & Icons, Cross-Region
+     State, Animations & Console).
+   - **Backend / API / Test gates:** real audit of cohesion & layering (no
+     monoliths, orphan files, or circular dependencies), security & scope
+     invariants (sanitization, tenant/relationship isolation, canonical
+     creation), data & API hygiene (zero N+1, DB-side filtering, stateless
+     handlers, lean payloads), and `prune-tests` audit (observable behavior
+     only, domain-named test files < 600 lines, centralized fixtures).
+   - If any dimension fails, run `herdr-canvas loop-retry <GATE> --reason "<failed dimension>"`
+     (with `--reopen` on parallel fan-ins) instead of passing the gate.
+
 ## Tracking Workflow for Agents
 
 1. **Plan & frame**: build the dependency graph with `--status todo` (and
-   `--status doing` for active work), add `--type check` + `loop` on verifiable
-   deliverables, and group phases/tracks into named frames.
+   `--status doing` for active work), include the mandatory quality directives
+   above in every UI and/or backend card body, add `--type check` + `loop` on
+   verifiable deliverables, and group phases/tracks into named frames.
 2. **Claim active work**: when you (or a helper agent) pick up a card, mark it
    `--status doing` and run `herdr-canvas assign <CODE> "$HC_TERMINAL_ID"` (or
    the helper's terminal address) so its live status pill appears on the Canvas.
@@ -201,7 +241,7 @@ over flat card dumps:
    unblock downstream cards visually.
 4. **Use loop commands at gates (never just flip status manually)**:
    - If validation fails, run `herdr-canvas loop-retry <GATE> --reason "<what failed>"` — in parallel fan-ins, pass `--reopen <ONLY_FAILING_CARDS>` so already-passing sibling tasks stay `done`, or `--only-gate` to re-run just the check.
-   - Once the `--until` condition is satisfied, close the cycle with `herdr-canvas loop-pass <GATE>`.
+   - Only run `herdr-canvas loop-pass <GATE>` once the `--until` condition and all applicable quality gate dimensions (UI 5-dimension parity and/or backend architecture + `prune-tests` audit) have actually been verified.
 5. **Keep boards fresh**: when past deliveries are completely finished and no
    longer needed on the active canvas, offer or use `herdr-canvas archive` to
    move them into `Arquivados`.
