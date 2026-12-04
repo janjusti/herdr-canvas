@@ -142,39 +142,81 @@ export async function loadCanvasSkills() {
   return entries;
 }
 
+function toFileUri(absPath) {
+  return (
+    "file://" +
+    String(absPath)
+      .split("/")
+      .map((seg) => encodeURIComponent(seg).replace(/'/g, "%27"))
+      .join("/")
+  );
+}
+
+async function callLinuxFileManager1(method, absPath) {
+  if (!absPath) return false;
+  const uri = toFileUri(absPath);
+  const res = await exec("gdbus", [
+    "call",
+    "--session",
+    "--dest",
+    "org.freedesktop.FileManager1",
+    "--object-path",
+    "/org/freedesktop/FileManager1",
+    "--method",
+    `org.freedesktop.FileManager1.${method}`,
+    `['${uri}']`,
+    "",
+  ]).catch(() => null);
+  return Boolean(res && res.code === 0);
+}
+
 export async function revealSkillInFileManager(skill) {
   const absDir = skill?.absDir;
   const absFile = skill?.absFile;
   if (!absDir) return;
-  const dirExists = await fs.exists(absDir).catch(() => false);
-  if (!dirExists) {
-    notify({
-      title: `Pasta da skill não encontrada`,
-      body: skill.displayDir || absDir,
-      level: "warning",
-      timeout: 2400,
-    });
-    return;
-  }
   const platform = herdrWindow?.()?.platform;
   try {
     if (platform === "macos") {
-      const fileExists = absFile ? await fs.exists(absFile).catch(() => false) : false;
-      await exec("open", fileExists ? ["-R", absFile] : [absDir]);
+      const r1 = absFile ? await exec("open", ["-R", absFile]).catch(() => null) : null;
+      if (r1 && r1.code === 0) return;
+      const r2 = await exec("open", [absDir]);
+      if (r2.code === 0) return;
     } else if (platform === "windows") {
-      const fileExists = absFile ? await fs.exists(absFile).catch(() => false) : false;
-      await exec("explorer", fileExists ? [`/select,${absFile}`] : [absDir]);
+      const r1 = absFile ? await exec("explorer", [`/select,${absFile}`]).catch(() => null) : null;
+      if (r1 && r1.code === 0) return;
+      const r2 = await exec("explorer", [absDir]);
+      if (r2.code === 0) return;
     } else {
-      await exec("xdg-open", [absDir]);
+      // Prefer freedesktop FileManager1 (activates Flea/Nautilus/Dolphin detached and selects SKILL.md).
+      if (await callLinuxFileManager1("ShowItems", absFile)) return;
+      if (await callLinuxFileManager1("ShowFolders", absDir)) return;
+      // Fallback: launch xdg-open detached so Herdr's exec pipe/timeout never blocks or kills it.
+      const r = await exec("sh", [
+        "-c",
+        'if [ ! -e "$1" ]; then exit 2; fi; if command -v setsid >/dev/null 2>&1; then setsid -f xdg-open "$1" >/dev/null 2>&1 </dev/null; else nohup xdg-open "$1" >/dev/null 2>&1 </dev/null & fi',
+        "canvas-open",
+        absDir,
+      ]);
+      if (r.code === 0) return;
+      if (r.code === 2) {
+        notify({
+          title: "Pasta da skill não encontrada",
+          body: skill.displayDir || absDir,
+          level: "warning",
+          timeout: 2400,
+        });
+        return;
+      }
     }
   } catch {
-    notify({
-      title: `Não foi possível abrir o gerenciador`,
-      body: skill.displayDir || absDir,
-      level: "warning",
-      timeout: 2400,
-    });
+    // Fall through to warning toast below.
   }
+  notify({
+    title: "Não foi possível abrir o gerenciador",
+    body: skill.displayDir || absDir,
+    level: "warning",
+    timeout: 2400,
+  });
 }
 
 function resolveFocusedTerminalTarget(space) {
@@ -193,6 +235,7 @@ function resolveFocusedTerminalTarget(space) {
 
 export function initSkills(view, _p, cx) {
   view.skillAt = 0;
+  view.opening = false;
   view.skills = getCachedCanvasSkills();
   view.handle = cx.focus_handle();
   view.handle.focus();
@@ -227,10 +270,17 @@ function runSkillChoice(p, skill, pasteToTerminal, cx) {
   });
 }
 
-function runOpenSkillFolder(p, skill) {
-  if (!skill) return;
-  enqueuePanelAction({ kind: "revealSkillPath", skill });
-  closeOverlay(p.overlay);
+function runOpenSkillFolder(view, p, skill, cx) {
+  if (!skill || view.opening) return;
+  view.opening = true;
+  // Close only after the fast D-Bus/detached launch finishes so the task is never torn down early.
+  cx.spawn(async () => {
+    try {
+      await revealSkillInFileManager(skill);
+    } finally {
+      closeOverlay(p.overlay);
+    }
+  });
 }
 
 export function renderSkills(view, p) {
@@ -381,12 +431,8 @@ export function renderSkills(view, p) {
                   .border_color(withAlpha(t.border, "00"))
                   .hover((s) => s.bg(withAlpha(t.foreground, "14")).border_color(t.border))
                   .tooltip(`Abrir no gerenciador de arquivos (${skill.displayDir})`)
-                  .on_mouse_down("left", (_e, cx) => {
-                    cx.stop_propagation();
-                  })
                   .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    runOpenSkillFolder(p, skill);
+                    runOpenSkillFolder(view, p, skill, cx);
                   })
                   .child(svg("mods/canvas/folder.svg").size(13).flex_none().text_color(t.muted)),
               ),

@@ -60,7 +60,7 @@ import {
 import { initEditor, renderEditor } from "./editor.js";
 import { initMenu, renderMenu } from "./menu.js";
 import { initTemplates, renderTemplates } from "./templates.js";
-import { initSkills, renderSkills, revealSkillInFileManager } from "./skills.js";
+import { initSkills, renderSkills } from "./skills.js";
 import { initFrameEditor, renderFrameEditor } from "./frame_editor.js";
 import { initLoopEditor, renderLoopEditor } from "./loop_editor.js";
 
@@ -545,10 +545,6 @@ export default class Canvas extends View {
             pasteCardReferenceToPane(action.space, action.board, action.card, action.target, cx);
           } else if (action.kind === "pasteSkill") {
             pasteSkillReferenceToPane(action.space, action.target, cx, action.skill);
-          } else if (action.kind === "revealSkillPath") {
-            cx.spawn(async () => {
-              await revealSkillInFileManager(action.skill);
-            });
           } else if (action.kind === "startConnect") {
             this.connectFromId = action.cardId;
             this.connectDrag = null;
