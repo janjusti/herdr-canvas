@@ -18,6 +18,7 @@ import {
   attachImageFiles,
   ensureImagePreview,
   removeImageFiles,
+  getPrimaryAppHome,
 } from "./store.js";
 
 function nextImageNum(ed) {
@@ -63,7 +64,7 @@ function cancelEditor(view, p, cx) {
   if (unsaved.length) {
     view.ed.addedImages = [];
     cx.spawn(async () => {
-      await removeImageFiles(unsaved);
+      await removeImageFiles(unsaved, null, getBoardById(view.ed?.spaceId));
     });
   }
   closeOverlay(p.overlay);
@@ -139,7 +140,7 @@ function removeAttachedImage(view, img, cx) {
   if (addedIdx >= 0) {
     ed.addedImages.splice(addedIdx, 1);
     cx.spawn(async () => {
-      await removeImageFiles([img]);
+      await removeImageFiles([img], null, getBoardById(ed.spaceId));
     });
   } else {
     ed.removedImages.push(img);
@@ -156,6 +157,7 @@ function removeAttachedImage(view, img, cx) {
 
 export function initEditor(view, p, cx) {
   const board = getBoardById(p.spaceId);
+  const space = spaces().find((s) => s.id === p.spaceId);
   const existing = p.cardId ? board?.cards.find((c) => c.id === p.cardId) : null;
   const initialImages = Array.isArray(existing?.images)
     ? existing.images.map((im) => ({ ...im }))
@@ -165,6 +167,7 @@ export function initEditor(view, p, cx) {
     isNew: !existing,
     spaceId: p.spaceId,
     cardId: existing?.id ?? null,
+    originalCard: existing ? JSON.stringify([existing.type, existing.status, existing.priority, existing.title, existing.body, existing.images ?? []]) : null,
     code: existing?.code ?? null,
     type: existing?.type ?? p.initialType ?? "idea",
     status: existing?.status ?? "todo",
@@ -231,8 +234,9 @@ export function initEditor(view, p, cx) {
     cx.spawn(async (cx) => {
       let updated = false;
       for (const im of view.ed.images) {
-        const before = im.previewPath;
+        const before = space?.machine ? im._localPreviewPath : im.previewPath;
         const after = await ensureImagePreview(board, im);
+        if (space?.machine && after) im._localPreviewPath = after;
         if (after && after !== before) updated = true;
       }
       if (updated) cx.notify();
@@ -257,10 +261,17 @@ export function saveEditor(view, p, cx) {
     closeOverlay(p.overlay);
     return;
   }
-  const images = (ed.images ?? []).map((im) => ({ ...im }));
+  if (space.machine && !ed.isNew) {
+    const current = getBoardById(ed.spaceId)?.cards.find((c) => c.id === ed.cardId);
+    const signature = current && JSON.stringify([current.type, current.status, current.priority, current.title, current.body, current.images ?? []]);
+    if (signature !== ed.originalCard) {
+      ed.imageNotice = "Este card foi alterado em outra sessão. Copie suas alterações e reabra o editor.";
+      cx.notify();
+      return;
+    }
+  }
+  const images = (ed.images ?? []).map(({ _localPreviewPath, ...im }) => ({ ...im }));
   const removed = [...(ed.removedImages ?? [])];
-  ed.addedImages = [];
-  ed.removedImages = [];
 
   cx.spawn(async () => {
     if (ed.isNew) {
@@ -289,8 +300,10 @@ export function saveEditor(view, p, cx) {
       });
     }
     if (removed.length) {
-      await removeImageFiles(removed);
+      await removeImageFiles(removed, null, getBoardById(ed.spaceId));
     }
+    ed.addedImages = [];
+    ed.removedImages = [];
     closeOverlay(p.overlay);
   });
 }
@@ -611,14 +624,17 @@ export function renderEditor(view, p) {
                         .hover((s) => s.border_color(t.accent))
                         .tooltip(`${im.relPath || im.filename} — clique para abrir`)
                         .on_click((_e, cx) => {
-                          if (!im.absPath) return;
+                          const path = space?.machine
+                            ? (im._localPreviewPath ? `${getPrimaryAppHome()}/${im._localPreviewPath}` : null)
+                            : im.absPath;
+                          if (!path) return;
                           const opener = herdrWindow?.()?.platform === "macos" ? "open" : "xdg-open";
                           cx.spawn(async () => {
-                            await exec(opener, [im.absPath]).catch(() => {});
+                            await exec(opener, [path]).catch(() => {});
                           });
                         })
-                        .when(Boolean(im.previewPath), (box) =>
-                          box.child(image(im.previewPath).w(112).h(68)),
+                        .when(Boolean(space?.machine ? im._localPreviewPath : im.previewPath), (box) =>
+                          box.child(image(space?.machine ? im._localPreviewPath : im.previewPath).w(112).h(68)),
                         )
                         .child(
                           div()
@@ -691,7 +707,7 @@ export function renderEditor(view, p) {
                 const unsaved = ed.addedImages ?? [];
                 ed.addedImages = [];
                 cx.spawn(async () => {
-                  await removeImageFiles(unsaved);
+                  await removeImageFiles(unsaved, null, getBoardById(ed.spaceId));
                   await deleteCard(space, ed.cardId);
                   closeOverlay(p.overlay);
                 });

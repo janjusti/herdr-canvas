@@ -8,12 +8,14 @@ the exact same file without duplicating previews.
 """
 
 import argparse
+import base64
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 MIME_EXTS = [
@@ -25,6 +27,7 @@ MIME_EXTS = [
 ]
 
 ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+MAX_TRANSFER_IMAGE_BYTES = 5 * 1024 * 1024
 
 
 def emit(payload: dict, code: int = 0) -> None:
@@ -205,6 +208,26 @@ def cmd_sync_preview(args: argparse.Namespace) -> None:
     emit({"ok": dst.is_file(), "previewPath": preview_rel})
 
 
+def cmd_encode(args: argparse.Namespace) -> None:
+    with args.source.open("rb") as stream:
+        data = stream.read(MAX_TRANSFER_IMAGE_BYTES + 1)
+    if len(data) > MAX_TRANSFER_IMAGE_BYTES:
+        raise SystemExit("Image exceeds 5 MiB")
+    print(base64.b64encode(data).decode("ascii"))
+
+
+def cmd_decode(args: argparse.Namespace) -> None:
+    data = base64.b64decode(args.source.read_bytes(), validate=True)
+    fd, temporary = tempfile.mkstemp(dir=args.destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, args.destination)
+        args.source.unlink()
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -232,6 +255,15 @@ def main() -> None:
     cs.add_argument("--src", required=True)
     cs.add_argument("--filename", required=True)
     cs.set_defaults(func=cmd_sync_preview)
+
+    encode = sub.add_parser("encode")
+    encode.add_argument("source", type=Path)
+    encode.set_defaults(func=cmd_encode)
+
+    decode = sub.add_parser("decode")
+    decode.add_argument("source", type=Path)
+    decode.add_argument("destination", type=Path)
+    decode.set_defaults(func=cmd_decode)
 
     args = p.parse_args()
     args.func(args)
