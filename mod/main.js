@@ -289,19 +289,19 @@ class EdgeFlowLayer extends View {
     cx.spawn(async (cx) => {
       while (this.alive) {
         const st = FLOW_CHANNELS.get(this.flowKey);
-        if (st?.pulses.length) {
+        if (!st) return;
+        if (st.pulses.length) {
           const now = Date.now();
           st.pulses = st.pulses.filter((pulse) => isPulseLive(pulse, now));
           if (!st.pulses.length && !st.edges.length) st.active = false;
         }
-        if (!st || !st.active || st.paused || appWindow()?.visible === false) {
+        if (!st.active || st.paused || appWindow()?.visible === false) {
           if (this.hasPainted) {
             this.hasPainted = false;
             cx.notify();
           }
           await new Promise((resolve) => {
-            if (st) st.wake = resolve;
-            else resolve();
+            st.wake = resolve;
           });
           const cur = FLOW_CHANNELS.get(this.flowKey);
           if (cur) cur.wake = null;
