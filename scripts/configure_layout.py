@@ -93,7 +93,13 @@ known_tabs = {"tabs", "sheet-tabs"}
 generated = active_layout.endswith("-canvas") and (
     layouts_dir / f"{active_layout.removesuffix('-canvas')}.json"
 ).is_file()
+pane_canvas = mods_dir / "pane-canvas"
+pane_js_path = pane_canvas / "main.js"
+drag_source = Path(__file__).with_name("pane_canvas_drag.js")
+drag_import = 'from "./pane_canvas_drag.js"'
 if "canvas" in mod_names and not (generated and mod_names & known_tabs):
+    if pane_js_path.is_file() and drag_import in pane_js_path.read_text(encoding="utf-8"):
+        shutil.copy2(drag_source, pane_canvas / drag_source.name)
     print(f"  ✓ Active layout '{active_layout}' already includes the Canvas panel (left untouched).")
     raise SystemExit(0)
 
@@ -106,56 +112,30 @@ for name in sorted(known_tabs & mod_names):
 
 # 2. Clone shipped `pane` -> `pane-canvas` with Canvas right-drag drop highlight.
 base_pane = mods_dir / "pane"
-pane_canvas = mods_dir / "pane-canvas"
 if base_pane.is_dir():
     shutil.copytree(base_pane, pane_canvas, dirs_exist_ok=True)
-    pane_js_path = pane_canvas / "main.js"
     if pane_js_path.is_file():
         js = pane_js_path.read_text(encoding="utf-8")
         js = js.replace("mods/pane/", "mods/pane-canvas/")
-        if "herdr.canvas.drag.v1" not in js:
-            js = js.replace(
-                'import { panes, props, run, theme, home, layout } from "herdr";',
-                'import { panes, props, run, theme, home, layout } from "herdr";\n\nconst DRAG_SYM = Symbol.for("herdr.canvas.drag.v1");',
-                1,
-            )
-            js = js.replace(
-                "init() { this.hovered = false; }",
-                "init() { this.hovered = false; this.dropTarget = false; this.dropCode = null; }",
-                1,
-            )
+        focus_hook = '      .on_click(() => run("pane.focus", { pane }))'
+        if (
+            drag_import not in js
+            and "herdr.canvas.drag.v1" not in js
+            and focus_hook in js
+        ):
+            shutil.copy2(drag_source, pane_canvas / drag_source.name)
+            js = 'import { isCanvasDropTarget, trackCanvasDrag } from "./pane_canvas_drag.js";\n' + js
             js = js.replace(
                 '.bg(t.background)',
-                '.bg(globalThis[DRAG_SYM]?.active && globalThis[DRAG_SYM]?.targetPane === pane ? t.selected : t.background)',
+                '.bg(isCanvasDropTarget(pane) ? t.selected : t.background)',
                 1,
             )
             js = js.replace(
                 '.border_color(t.border)',
-                '.border_color(globalThis[DRAG_SYM]?.active && globalThis[DRAG_SYM]?.targetPane === pane ? t.accent : t.border)',
+                '.border_color(isCanvasDropTarget(pane) ? t.accent : t.border)',
                 1,
             )
-            hook = """      .on_window_mouse_move((e, cx) => {
-        const d = globalThis[DRAG_SYM];
-        if (!d?.pending && !d?.active) {
-          if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); }
-          return;
-        }
-        const cur = this.me();
-        if (cur?.terminal && e.bounds) {
-          const lbl = cur.name || ((cur.program?.agent || cur.program?.shell) && cur.program.name) || cur.title || cur.terminal;
-          d.paneBounds.set(cur.pane, { x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height, pane: cur.pane, terminal: cur.terminal, tab: cur.tab, label: lbl });
-        }
-        if (!d.active) return;
-        const matched = Boolean(cur && d.targetPane === cur.pane);
-        const tag = d.kind === "skill" ? "skill" : d.code;
-        if (matched !== this.dropTarget || (matched && this.dropCode !== tag)) {
-          this.dropTarget = matched; this.dropCode = tag; cx.notify();
-        }
-      })
-      .on_window_mouse_up("right", (_e, cx) => { if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); } })
-      .on_window_mouse_up("left", (_e, cx) => { if (this.dropTarget) { this.dropTarget = false; this.dropCode = null; cx.notify(); } })
-      .on_click(() => run("pane.focus", { pane }))"""
-            js = js.replace('      .on_click(() => run("pane.focus", { pane }))', hook, 1)
+            js = js.replace(focus_hook, f"      .when(true, el => trackCanvasDrag(el, this))\n{focus_hook}", 1)
         pane_js_path.write_text(js, encoding="utf-8")
     print("  ✓ Created cloned pane mod -> mods/pane-canvas")
 
