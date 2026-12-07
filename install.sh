@@ -100,7 +100,8 @@ if [[ -L "$TARGET_MOD" ]]; then
   rm "$TARGET_MOD"
 fi
 mkdir -p "$TARGET_MOD"
-cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
+cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.sh \
+  "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
 cp "$SRC_DIR/skill/scripts/canvas_discovery.py" "$TARGET_MOD/"
 if [[ "$MOD_NAME" != canvas ]]; then
   python3 "$SRC_DIR/scripts/rename_mod.py" "$TARGET_MOD" "$MOD_NAME"
