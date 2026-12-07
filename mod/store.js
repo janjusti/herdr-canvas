@@ -2,6 +2,7 @@
 import * as fs from "fs/promises";
 import { appHome, home, spaces, panes, focused, agents, terminals, run, exec, readTextFile, closeOverlay, notify, setShared, shared, checking } from "herdr";
 import {
+  copyExternalFile,
   focusAgentInMainWindow,
   mkdirExternal,
   pasteTextToMainWindowTerminal,
@@ -638,6 +639,12 @@ export async function attachImageFiles(board, space, prefix, num, paths) {
   }
 }
 
+async function mirrorDetachedPreview(path) {
+  if (!isDetachedWindow() || !path.startsWith("data/canvas/") || path.split("/").includes("..")) return;
+  // Herdr resolves image assets from the app home of the window rendering them.
+  await copyExternalFile(`${getPrimaryAppHome()}/${path}`, `${appHome()}/${path}`);
+}
+
 export async function ensureImagePreview(board, img) {
   if (remoteBoard(board)) {
     const space = spaces().find((s) => s.id === board.spaceId);
@@ -652,6 +659,7 @@ export async function ensureImagePreview(board, img) {
       await writeCanvasTextFile(tmp, result.data);
       const saved = await exec("python3", [canvasImagesScriptPath(), "decode", tmp, target], { timeout: 10000 });
       if (saved.code !== 0) throw new Error(saved.stderr);
+      await mirrorDetachedPreview(rel);
       return rel;
     } catch {
       return null;
@@ -677,13 +685,14 @@ export async function ensureImagePreview(board, img) {
     );
     const parsed = JSON.parse((res?.stdout || "").trim() || "{}");
     if (parsed.ok && parsed.previewPath) {
+      await mirrorDetachedPreview(parsed.previewPath);
       img.previewPath = parsed.previewPath;
       return parsed.previewPath;
     }
   } catch {
     // Best-effort preview mirror.
   }
-  return img?.previewPath ?? null;
+  return isDetachedWindow() ? null : img?.previewPath ?? null;
 }
 
 export async function removeImageFiles(images, keepPaths = null, board = null) {

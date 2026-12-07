@@ -124,15 +124,18 @@ def main():
     prepare.add_argument("primary_home", type=Path)
     prepare.add_argument("popout_home", type=Path)
     prepare.add_argument("layout_name")
-    move = subcommands.add_parser("move")
-    move.add_argument("source", type=Path)
-    move.add_argument("destination", type=Path)
+    for action in ("copy", "move"):
+        transfer = subcommands.add_parser(action)
+        transfer.add_argument("source", type=Path)
+        transfer.add_argument("destination", type=Path)
     for action in ("mkdir", "unlink"):
         subcommands.add_parser(action).add_argument("path", type=Path)
 
     args = parser.parse_args()
     if args.action == "prepare":
         prepare_window(args.primary_home, args.popout_home, args.layout_name)
+    elif args.action == "copy":
+        copy_atomic(args.source, args.destination)
     elif args.action == "move":
         move_atomic(args.source, args.destination)
     elif args.action == "mkdir":

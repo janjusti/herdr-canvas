@@ -177,6 +177,13 @@ export async function mkdirExternal(dirPath) {
   }
 }
 
+export async function copyExternalFile(source, destination) {
+  const res = await popoutFiles("copy", [source, destination]);
+  if (res.code !== 0) {
+    throw new Error(res.stderr?.trim() || `Falha ao copiar ${source}`);
+  }
+}
+
 export async function unlinkExternal(filePath) {
   await popoutFiles("unlink", [filePath]).catch(() => {});
 }

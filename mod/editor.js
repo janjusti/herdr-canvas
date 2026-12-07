@@ -19,6 +19,7 @@ import {
   ensureImagePreview,
   removeImageFiles,
   getPrimaryAppHome,
+  isDetachedWindow,
 } from "./store.js";
 
 function nextImageNum(ed) {
@@ -70,6 +71,12 @@ function cancelEditor(view, p, cx) {
   closeOverlay(p.overlay);
 }
 
+async function prepareLocalAttachmentPreview(board, space, img) {
+  if (!space.machine && isDetachedWindow()) {
+    img._localPreviewPath = await ensureImagePreview(board, img);
+  }
+}
+
 function pasteClipboardImage(view, p, cx) {
   const ed = view.ed;
   if (!ed || ed.imageBusy) return;
@@ -85,8 +92,8 @@ function pasteClipboardImage(view, p, cx) {
   const prefix = cardImagePrefix(board, ed);
   cx.spawn(async (cx) => {
     const res = await pasteImageFromClipboard(board, space, prefix, num);
-    ed.imageBusy = false;
     if (res?.ok && res.image) {
+      await prepareLocalAttachmentPreview(board, space, res.image);
       ed.images.push(res.image);
       ed.addedImages.push(res.image);
       insertTokenAtCursor(view, `[imagem ${res.image.num}]`);
@@ -95,6 +102,7 @@ function pasteClipboardImage(view, p, cx) {
     } else {
       ed.imageNotice = res?.error || "Nenhuma imagem na área de transferência.";
     }
+    ed.imageBusy = false;
     cx.notify();
   });
 }
@@ -114,10 +122,10 @@ function attachLocalImages(view, p, paths, cx) {
   const prefix = cardImagePrefix(board, ed);
   cx.spawn(async (cx) => {
     const res = await attachImageFiles(board, space, prefix, num, paths);
-    ed.imageBusy = false;
     if (res?.images?.length) {
       const tags = [];
       for (const img of res.images) {
+        await prepareLocalAttachmentPreview(board, space, img);
         ed.images.push(img);
         ed.addedImages.push(img);
         tags.push(`[imagem ${img.num}]`);
@@ -128,6 +136,7 @@ function attachLocalImages(view, p, paths, cx) {
     } else {
       ed.imageNotice = res?.errors?.[0] || "Nenhuma imagem válida selecionada.";
     }
+    ed.imageBusy = false;
     cx.notify();
   });
 }
@@ -231,12 +240,13 @@ export function initEditor(view, p, cx) {
 
   // Ensure preview mirrors exist for any images attached via CLI or external sync.
   if (board && initialImages.length) {
+    const useWindowPreview = Boolean(space?.machine || isDetachedWindow());
     cx.spawn(async (cx) => {
       let updated = false;
       for (const im of view.ed.images) {
-        const before = space?.machine ? im._localPreviewPath : im.previewPath;
+        const before = useWindowPreview ? im._localPreviewPath : im.previewPath;
         const after = await ensureImagePreview(board, im);
-        if (space?.machine && after) im._localPreviewPath = after;
+        if (useWindowPreview && after) im._localPreviewPath = after;
         if (after && after !== before) updated = true;
       }
       if (updated) cx.notify();
@@ -313,6 +323,7 @@ export function renderEditor(view, p) {
   const ed = view.ed;
   const canSave = Boolean((ed.title ?? "").trim());
   const space = spaces().find((s) => s.id === ed.spaceId);
+  const previewPath = (im) => space?.machine || isDetachedWindow() ? im._localPreviewPath : im.previewPath;
   const board = getBoardById(ed.spaceId);
   const existing = ed.cardId ? board?.cards.find((c) => c.id === ed.cardId) : null;
 
@@ -633,8 +644,8 @@ export function renderEditor(view, p) {
                             await exec(opener, [path]).catch(() => {});
                           });
                         })
-                        .when(Boolean(space?.machine ? im._localPreviewPath : im.previewPath), (box) =>
-                          box.child(image(space?.machine ? im._localPreviewPath : im.previewPath).w(112).h(68)),
+                        .when(Boolean(previewPath(im)), (box) =>
+                          box.child(image(previewPath(im)).w(112).h(68)),
                         )
                         .child(
                           div()
