@@ -116,27 +116,17 @@ def read_clipboard_image() -> tuple[bytes | None, str | None, str | None]:
                 pass
         if shutil.which("osascript"):
             try:
-                import tempfile
-                fd, tmp = tempfile.mkstemp(suffix=".png")
-                os.close(fd)
-                script = (
-                    f'set f to open for access POSIX file "{tmp}" with write permission\n'
-                    'try\n'
-                    '  write (the clipboard as «class PNGf») to f\n'
-                    '  close access f\n'
-                    'on error errMsg\n'
-                    '  close access f\n'
-                    '  error errMsg\n'
-                    'end try'
-                )
-                res = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5, check=False)
-                raw = Path(tmp).read_bytes() if Path(tmp).is_file() else b""
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                if res.returncode == 0 and raw:
-                    return raw, "png", None
+                script = Path(__file__).resolve().with_name("canvas_clipboard.applescript")
+                with tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "clipboard.png"
+                    target.touch()
+                    res = subprocess.run(
+                        ["osascript", str(script), str(target)], capture_output=True, timeout=5, check=False
+                    )
+                    if res.returncode == 0 and target.is_file():
+                        raw = target.read_bytes()
+                        if raw:
+                            return raw, "png", None
             except Exception as exc:
                 return None, None, f"Falha ao ler clipboard macOS: {exc}"
 

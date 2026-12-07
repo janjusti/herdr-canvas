@@ -100,7 +100,7 @@ if [[ -L "$TARGET_MOD" ]]; then
   rm "$TARGET_MOD"
 fi
 mkdir -p "$TARGET_MOD"
-cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.sh \
+cp "$SRC_DIR"/mod/*.js "$SRC_DIR"/mod/*.py "$SRC_DIR"/mod/*.sh "$SRC_DIR"/mod/*.applescript \
   "$SRC_DIR"/mod/*.svg "$SRC_DIR/mod/mod.json" "$SRC_DIR/mod/jsconfig.json" "$TARGET_MOD/"
 cp "$SRC_DIR/skill/scripts/canvas_discovery.py" "$TARGET_MOD/"
 if [[ "$MOD_NAME" != canvas ]]; then
@@ -133,7 +133,7 @@ else
   cp "$SRC_DIR/skill/SKILL.md" "$TARGET_SKILL/SKILL.md"
   cp "$SRC_DIR/skill/scripts/canvas_cli.py" "$TARGET_SKILL/scripts/canvas_cli.py"
   cp "$SRC_DIR/skill/scripts/canvas_discovery.py" "$TARGET_SKILL/scripts/canvas_discovery.py"
-  cp "$SRC_DIR/mod/canvas_images.py" "$TARGET_SKILL/scripts/canvas_images.py"
+  cp "$SRC_DIR/mod/canvas_images.py" "$SRC_DIR/mod/canvas_clipboard.applescript" "$TARGET_SKILL/scripts/"
   chmod +x "$TARGET_SKILL/scripts/canvas_cli.py"
   ok "Installed skill into $TARGET_SKILL"
 fi

@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 
-MOD_FILES = {".js", ".py", ".sh", ".svg", ".json"}
+MOD_FILES = {".js", ".py", ".sh", ".applescript", ".svg", ".json"}
 
 
 def read_json_object(path):
